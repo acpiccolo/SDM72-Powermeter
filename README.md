@@ -109,15 +109,17 @@ optional `username` and `password`, `topic` (`sdm72`), `client_id`
 `MQTT_TLS`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`,
 `MQTT_QOS`, and `MQTT_KEEP_ALIVE_SECS`.
 
-All five device daemons use the same retained MQTT contract:
+All device daemons use the same retained MQTT availability topics:
 
 - `<topic>/availability`: daemon status `online`/`offline`, retained at QoS 1;
   `offline` is also the MQTT Last Will.
 - `<topic>/device/availability`: device status `online`/`offline`/`unknown`,
   retained at QoS 1.
-- `<topic>/state`: retained at the configured telemetry QoS, with a JSON
-  envelope containing `schema_version`, `device`, `timestamp_unix_ms`, and
-  `values`.
+
+The four other device daemons publish measurements in a retained JSON envelope
+on `<topic>/state` at the configured telemetry QoS. SDM72 keeps its individual
+measurement topics instead: each value is sent as a scalar payload to
+`<topic>/<MeasurementName>` at the configured QoS, without retaining it.
 
 Example envelope shape (`values` contains device-specific readings):
 
@@ -132,12 +134,12 @@ Example envelope shape (`values` contains device-specific readings):
 
 #### Device-Specific MQTT Behavior
 
-The SDM72 `values` object contains all meter readings. This read-only daemon
-does not subscribe to MQTT control topics. The old individual measurement
-topics, `<topic>/JSON`, and `<topic>/meter_availability` are no longer
-published; migrate consumers to `<topic>/state`. Hardware reconnection uses
+SDM72 publishes each reading individually using the legacy names, for example
+`<topic>/L1_Voltage` and `<topic>/Total_Power`. It does not publish JSON
+measurements or subscribe to MQTT control topics. On connection it clears any
+previously retained `<topic>/state` payload. Hardware reconnection uses
 exponential backoff capped at 30 seconds. The global `--no-json` option affects
-console output only; MQTT always publishes the JSON envelope.
+console output only.
 
 ## Library Usage
 The `sdm72_lib` crate provides two main ways to interact with the SDM72 energy meters:

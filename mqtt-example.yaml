@@ -10,7 +10,7 @@ tls: false
 topic: sdm72
 client_id: sdm72-meter
 # Retained status: <topic>/availability and <topic>/device/availability.
-# Retained telemetry: <topic>/state (shared JSON envelope).
+# Individual, non-retained measurements: <topic>/<MeasurementName>.
 # Telemetry QoS: 0, 1, or 2. Availability always uses retained QoS 1.
 qos: 0
 # MQTT keep-alive interval in seconds.

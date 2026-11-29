@@ -2,13 +2,9 @@ use anyhow::{bail, Context, Result};
 use rumqttc::{
     AsyncClient, Broker, Event, EventLoop, Incoming, LastWill, MqttOptions, PublishOptions, QoS,
 };
+use sdm72_lib::tokio_common::AllValues;
 use serde::Deserialize;
-use std::{
-    str::FromStr,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
-
-const DEVICE_NAME: &str = "sdm72";
+use std::{str::FromStr, time::Duration};
 
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -216,31 +212,102 @@ impl MqttPublisher {
             .context("Cannot publish hardware availability")
     }
 
-    pub async fn publish_values(&self, values: &sdm72_lib::tokio_common::AllValues) -> Result<()> {
-        let payload = state_payload(DEVICE_NAME, serde_json::to_value(values)?)?;
-        self.client
-            .publish(
-                format!("{}/state", self.topic),
-                payload,
-                PublishOptions::new(self.qos).retained(),
-            )
-            .await
-            .context("Cannot publish SDM72 state")
+    pub async fn publish_values(&self, values: &AllValues) -> Result<()> {
+        for (name, payload) in measurement_messages(values) {
+            self.client
+                .publish(
+                    format!("{}/{name}", self.topic),
+                    payload,
+                    PublishOptions::new(self.qos),
+                )
+                .await
+                .with_context(|| format!("Cannot publish MQTT topic {name}"))?;
+        }
+        Ok(())
     }
 }
 
-fn state_payload(device: &str, values: serde_json::Value) -> Result<String> {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("System clock is before the Unix epoch")?
-        .as_millis() as u64;
-    Ok(serde_json::json!({
-        "schema_version": 1,
-        "device": device,
-        "timestamp_unix_ms": timestamp,
-        "values": values,
-    })
-    .to_string())
+fn measurement_messages(values: &AllValues) -> Vec<(&'static str, String)> {
+    vec![
+        ("L1_Voltage", values.l1_voltage.to_string()),
+        ("L2_Voltage", values.l2_voltage.to_string()),
+        ("L3_Voltage", values.l3_voltage.to_string()),
+        ("L1_Current", values.l1_current.to_string()),
+        ("L2_Current", values.l2_current.to_string()),
+        ("L3_Current", values.l3_current.to_string()),
+        ("L1_Power_Active", values.l1_power_active.to_string()),
+        ("L2_Power_Active", values.l2_power_active.to_string()),
+        ("L3_Power_Active", values.l3_power_active.to_string()),
+        ("L1_Power_Apparent", values.l1_power_apparent.to_string()),
+        ("L2_Power_Apparent", values.l2_power_apparent.to_string()),
+        ("L3_Power_Apparent", values.l3_power_apparent.to_string()),
+        ("L1_Power_Reactive", values.l1_power_reactive.to_string()),
+        ("L2_Power_Reactive", values.l2_power_reactive.to_string()),
+        ("L3_Power_Reactive", values.l3_power_reactive.to_string()),
+        ("L1_Power_Factor", values.l1_power_factor.to_string()),
+        ("L2_Power_Factor", values.l2_power_factor.to_string()),
+        ("L3_Power_Factor", values.l3_power_factor.to_string()),
+        ("L-N_average_Voltage", values.ln_average_voltage.to_string()),
+        ("L-N_average_Current", values.ln_average_current.to_string()),
+        ("Total_Line_Current", values.total_line_current.to_string()),
+        ("Total_Power", values.total_power.to_string()),
+        (
+            "Total_Power_Apparent",
+            values.total_power_apparent.to_string(),
+        ),
+        (
+            "Total_Power_Reactive",
+            values.total_power_reactive.to_string(),
+        ),
+        ("Total_Power_Factor", values.total_power_factor.to_string()),
+        ("Frequency", values.frequency.to_string()),
+        (
+            "Import_Energy_Active",
+            values.import_energy_active.to_string(),
+        ),
+        (
+            "Export_Energy_Active",
+            values.export_energy_active.to_string(),
+        ),
+        ("L1-L2_Voltage", values.l1l2_voltage.to_string()),
+        ("L2-L3_Voltage", values.l2l3_voltage.to_string()),
+        ("L3-L1_Voltage", values.l3l1_voltage.to_string()),
+        ("L-L_average_Voltage", values.ll_average_voltage.to_string()),
+        ("Neutral_Current", values.neutral_current.to_string()),
+        (
+            "Total_Energy_Active",
+            values.total_energy_active.to_string(),
+        ),
+        (
+            "Total_Energy_Reactive",
+            values.total_energy_reactive.to_string(),
+        ),
+        (
+            "Resettable_Total_Energy_Active",
+            values.resettable_total_energy_active.to_string(),
+        ),
+        (
+            "Resettable_Total_Energy_Reactive",
+            values.resettable_total_energy_reactive.to_string(),
+        ),
+        (
+            "Resettable_Import_Energy_Active",
+            values.resettable_import_energy_active.to_string(),
+        ),
+        (
+            "Resettable_Export_Energy_Active",
+            values.resettable_export_energy_active.to_string(),
+        ),
+        ("Net_kWh_Import_-_Export", values.net_kwh.to_string()),
+        (
+            "Import_Total_Energy_Active",
+            values.import_total_energy_active.to_string(),
+        ),
+        (
+            "Export_Total_Energy_Active",
+            values.export_total_energy_active.to_string(),
+        ),
+    ]
 }
 
 fn spawn_event_loop(client: AsyncClient, mut event_loop: EventLoop, topic: String) {
@@ -268,6 +335,16 @@ fn spawn_event_loop(client: AsyncClient, mut event_loop: EventLoop, topic: Strin
                         .await
                     {
                         log::error!("Failed to initialize hardware availability: {error}");
+                    }
+                    if let Err(error) = client
+                        .publish(
+                            format!("{topic}/state"),
+                            "",
+                            PublishOptions::new(QoS::AtLeastOnce).retained(),
+                        )
+                        .await
+                    {
+                        log::error!("Failed to clear legacy MQTT state: {error}");
                     }
                 }
                 Ok(_) => {}
@@ -297,12 +374,39 @@ mod tests {
     }
 
     #[test]
-    fn shared_state_envelope_contains_device_values_and_timestamp() {
-        let payload = state_payload("sdm72", serde_json::json!({"total_power": 42.0})).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(value["schema_version"], 1);
-        assert_eq!(value["device"], "sdm72");
-        assert!(value["timestamp_unix_ms"].is_u64());
-        assert_eq!(value["values"]["total_power"], 42.0);
+    fn individual_measurement_topics_keep_legacy_names_and_values() {
+        let values: AllValues = serde_json::from_str(
+            r#"{
+                "l1_voltage": 230.5, "l2_voltage": 0.0, "l3_voltage": 0.0,
+                "l1_current": 0.0, "l2_current": 0.0, "l3_current": 0.0,
+                "l1_power_active": 0.0, "l2_power_active": 0.0, "l3_power_active": 0.0,
+                "l1_power_apparent": 0.0, "l2_power_apparent": 0.0, "l3_power_apparent": 0.0,
+                "l1_power_reactive": 0.0, "l2_power_reactive": 0.0, "l3_power_reactive": 0.0,
+                "l1_power_factor": 0.0, "l2_power_factor": 0.0, "l3_power_factor": 0.0,
+                "l-n_average_voltage": 0.0, "l-n_average_current": 0.0,
+                "total_line_current": 0.0, "total_power": 42.0,
+                "total_power_apparent": 0.0, "total_power_reactive": 0.0,
+                "total_power_factor": 0.0, "frequency": 0.0,
+                "import_energy_active": 0.0, "export_energy_active": 0.0,
+                "l1-l2_voltage": 0.0, "l2-l3_voltage": 0.0, "l3-l1_voltage": 0.0,
+                "l-l_average_voltage": 0.0, "neutral_current": 0.0,
+                "total_energy_active": 0.0, "total_energy_reactive": 0.0,
+                "resettable_total_energy_active": 0.0,
+                "resettable_total_energy_reactive": 0.0,
+                "resettable_import_energy_active": 0.0,
+                "resettable_export_energy_active": 0.0,
+                "net_kwh_import_-_export": 0.0,
+                "import_total_energy_active": 0.0, "export_total_energy_active": 0.0
+            }"#,
+        )
+        .unwrap();
+        let messages = measurement_messages(&values);
+
+        assert_eq!(messages.len(), 42);
+        assert!(messages.contains(&("L1_Voltage", "230.5".to_string())));
+        assert!(messages.contains(&("Total_Power", "42".to_string())));
+        assert!(!messages
+            .iter()
+            .any(|(name, _)| *name == "state" || *name == "JSON"));
     }
 }
