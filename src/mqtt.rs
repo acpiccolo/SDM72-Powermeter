@@ -1,240 +1,195 @@
-use anyhow::{Context, Result};
-use paho_mqtt::{Client, ConnectOptionsBuilder, CreateOptionsBuilder};
+use anyhow::{bail, Context, Result};
+use rumqttc::{AsyncClient, Event, EventLoop, Incoming, LastWill, MqttOptions, QoS};
 use serde::Deserialize;
-use std::{
-    fmt,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
+use std::{str::FromStr, time::Duration};
+
+const HARDWARE_NAME: &str = "meter";
 
 #[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct MqttConfig {
-    uri: String,
+    #[serde(default = "default_host")]
+    host: String,
+    #[serde(default = "default_port")]
+    port: u16,
+    #[serde(default)]
+    tls: bool,
     username: Option<String>,
     password: Option<String>,
-    #[serde(default = "MqttConfig::default_topic")]
+    #[serde(default = "default_topic")]
     topic: String,
-    #[serde(default = "MqttConfig::default_qos")]
-    qos: i32,
-    #[serde(default = "MqttConfig::default_client_id")]
+    #[serde(default = "default_client_id")]
     client_id: String,
-    #[serde(
-        default = "MqttConfig::default_operation_timeout",
-        with = "humantime_serde"
-    )]
-    operation_timeout: Duration,
-    #[serde(
-        default = "MqttConfig::default_keep_alive_interval",
-        with = "humantime_serde"
-    )]
-    keep_alive_interval: Duration,
-    #[serde(
-        default = "MqttConfig::default_auto_reconnect_interval_min",
-        with = "humantime_serde"
-    )]
-    auto_reconnect_interval_min: Duration,
-    #[serde(
-        default = "MqttConfig::default_auto_reconnect_interval_max",
-        with = "humantime_serde"
-    )]
-    auto_reconnect_interval_max: Duration,
+    #[serde(default)]
+    qos: u8,
+    #[serde(default = "default_keep_alive_secs")]
+    keep_alive_secs: u64,
 }
 
-impl fmt::Debug for MqttConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MqttConfig")
-            .field("uri", &self.uri)
-            .field("username", &self.username)
-            .field(
-                "password",
-                &self.password.as_ref().map(|_| "********"),
-            )
-            .field("topic", &self.topic)
-            .field("qos", &self.qos)
-            .field("client_id", &self.client_id)
-            .field("operation_timeout", &self.operation_timeout)
-            .field("keep_alive_interval", &self.keep_alive_interval)
-            .field("auto_reconnect_interval_min", &self.auto_reconnect_interval_min)
-            .field("auto_reconnect_interval_max", &self.auto_reconnect_interval_max)
-            .finish()
-    }
+fn default_host() -> String {
+    "localhost".to_string()
+}
+
+const fn default_port() -> u16 {
+    1883
+}
+
+fn default_topic() -> String {
+    "sdm72".to_string()
+}
+
+fn default_client_id() -> String {
+    "sdm72-meter".to_string()
+}
+
+const fn default_keep_alive_secs() -> u64 {
+    30
 }
 
 impl MqttConfig {
-    fn default_topic() -> String {
-        "sdm72".into()
-    }
-
-    fn default_qos() -> i32 {
-        0
-    }
-
-    fn generate_random_string(len: usize) -> String {
-        use rand::distr::{Alphanumeric, SampleString};
-
-        Alphanumeric.sample_string(&mut rand::rng(), len)
-    }
-
-    fn default_client_id() -> String {
-        format!("sdm72-{}", Self::generate_random_string(8))
-    }
-
-    fn default_operation_timeout() -> Duration {
-        Duration::from_secs(10)
-    }
-
-    fn default_keep_alive_interval() -> Duration {
-        Duration::from_secs(30)
-    }
-
-    fn default_auto_reconnect_interval_min() -> Duration {
-        Duration::from_secs(1)
-    }
-
-    fn default_auto_reconnect_interval_max() -> Duration {
-        Duration::from_secs(30)
-    }
-
     pub const DEFAULT_CONFIG_FILE: &str = "mqtt.yaml";
 
-    pub fn load(config_file_path: &str) -> Result<Self> {
+    pub async fn load(config_file_path: &str) -> Result<Self> {
         log::debug!("Loading config file from {config_file_path:?}");
-        let config_file = std::fs::File::open(config_file_path)
+        let contents = tokio::fs::read_to_string(config_file_path)
+            .await
             .with_context(|| format!("Cannot open MQTT config file {config_file_path:?}"))?;
-        let mut config: Self = yaml_serde::from_reader(&config_file)
+        let mut config: Self = yaml_serde::from_str(&contents)
             .with_context(|| format!("Cannot read MQTT config from file: {config_file_path:?}"))?;
 
-        // Override settings with environment variables if set
-        if let Ok(env_uri) = std::env::var("MQTT_URI") {
-            config.uri = env_uri;
+        config.set_env_overrides()?;
+        if config.qos > 2 {
+            bail!("MQTT QoS must be 0, 1, or 2");
         }
-        if let Ok(env_user) = std::env::var("MQTT_USERNAME") {
-            config.username = Some(env_user);
-        }
-        if let Ok(env_pass) = std::env::var("MQTT_PASSWORD") {
-            config.password = Some(env_pass);
-        }
-        if let Ok(env_topic) = std::env::var("MQTT_TOPIC") {
-            config.topic = env_topic;
-        }
-        if let Ok(env_client_id) = std::env::var("MQTT_CLIENT_ID") {
-            config.client_id = env_client_id;
-        }
-
         Ok(config)
     }
 
-    pub fn create_client(&self) -> Result<Client> {
-        let create_opts = CreateOptionsBuilder::new()
-            .server_uri(&self.uri)
-            .client_id(&self.client_id)
-            .persistence(None) // In-memory persistence
-            .finalize();
-
-        let mut client = Client::new(create_opts)
-            .with_context(|| format!("Error creating MQTT client for server: {}", self.uri))?;
-
-        client.set_timeout(self.operation_timeout);
-
-
-        let mut conn_builder = ConnectOptionsBuilder::new();
-        conn_builder
-            .keep_alive_interval(self.keep_alive_interval)
-            .clean_session(true) // Typically true for telemetry publishers
-            .automatic_reconnect(
-                self.auto_reconnect_interval_min,
-                self.auto_reconnect_interval_max,
-            ); // Enable auto-reconnect
-
-        if let Some(user_name_str) = &self.username {
-            conn_builder.user_name(user_name_str.as_str());
+    fn set_env_overrides(&mut self) -> Result<()> {
+        if let Some(value) = env_value("MQTT_HOST")? {
+            self.host = value;
         }
-        if let Some(password_str) = &self.password {
-            conn_builder.password(password_str.as_str());
+        if let Some(value) = env_value("MQTT_PORT")? {
+            self.port = value;
         }
-        let conn_opts = conn_builder.finalize();
-
-        log::info!(
-            "Attempting to connect to MQTT broker: {} with client_id: {}",
-            self.uri,
-            self.client_id
-        );
-
-        let max_retries = 5;
-        let mut retry_count = 0;
-        let retry_delay = Duration::from_secs(2);
-
-        loop {
-            match client.connect(conn_opts.clone()) {
-                Ok(_) => {
-                    log::info!("Connected to MQTT broker.");
-                    break;
-                }
-                Err(e) => {
-                    retry_count += 1;
-                    if retry_count >= max_retries {
-                        return Err(e).with_context(|| {
-                            format!(
-                                "Failed to connect to MQTT broker after {max_retries} attempts"
-                            )
-                        });
-                    }
-                    log::warn!(
-                        "Failed to connect to MQTT broker ({e}). Retrying in {retry_delay:?} ({retry_count}/{max_retries})..."
-                    );
-                    std::thread::sleep(retry_delay);
-                }
-            }
+        if let Some(value) = env_value("MQTT_TLS")? {
+            self.tls = value;
         }
+        if let Some(value) = env_value("MQTT_USERNAME")? {
+            self.username = Some(value);
+        }
+        if let Some(value) = env_value("MQTT_PASSWORD")? {
+            self.password = Some(value);
+        }
+        if let Some(value) = env_value("MQTT_TOPIC")? {
+            self.topic = value;
+        }
+        if let Some(value) = env_value("MQTT_CLIENT_ID")? {
+            self.client_id = value;
+        }
+        if let Some(value) = env_value("MQTT_QOS")? {
+            self.qos = value;
+        }
+        if let Some(value) = env_value("MQTT_KEEP_ALIVE_SECS")? {
+            self.keep_alive_secs = value;
+        }
+        Ok(())
+    }
 
-        Ok(client)
+    fn mqtt_options(&self) -> MqttOptions {
+        let mut options = MqttOptions::new(&self.client_id, &self.host, self.port);
+        options.set_keep_alive(Duration::from_secs(self.keep_alive_secs));
+        if self.username.is_some() || self.password.is_some() {
+            options.set_credentials(
+                self.username.as_deref().unwrap_or_default(),
+                self.password.as_deref().unwrap_or_default(),
+            );
+        }
+        if self.tls {
+            options.set_transport(rumqttc::Transport::tls_with_default_config());
+        }
+        options.set_last_will(LastWill::new(
+            format!("{}/availability", self.topic),
+            "offline",
+            QoS::AtLeastOnce,
+            true,
+        ));
+        options
+    }
+
+    fn qos(&self) -> QoS {
+        match self.qos {
+            0 => QoS::AtMostOnce,
+            1 => QoS::AtLeastOnce,
+            2 => QoS::ExactlyOnce,
+            _ => unreachable!("QoS is validated while loading configuration"),
+        }
+    }
+}
+
+fn env_value<T: FromStr>(name: &str) -> Result<Option<T>>
+where
+    T::Err: std::fmt::Display,
+{
+    match std::env::var(name) {
+        Ok(value) => {
+            let parsed = value
+                .parse()
+                .map_err(|error| anyhow::anyhow!("Invalid value for {name}: {error}"))?;
+            Ok(Some(parsed))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Cannot read {name}")),
     }
 }
 
 pub struct MqttPublisher {
-    client: Client,
+    client: AsyncClient,
     topic: String,
-    qos: i32,
-    was_disconnected: AtomicBool,
+    qos: QoS,
 }
 
 impl MqttPublisher {
-    pub fn new(config_file: &str) -> Result<Self> {
-        let config = MqttConfig::load(config_file)?;
-        let client = config.create_client()?;
+    pub async fn new(config_file: &str) -> Result<Self> {
+        let config = MqttConfig::load(config_file).await?;
+        let topic = config.topic.clone();
+        let (client, event_loop) = AsyncClient::new(config.mqtt_options(), 10);
+        spawn_event_loop(client.clone(), event_loop, topic.clone());
+
         Ok(Self {
             client,
-            topic: config.topic,
-            qos: config.qos,
-            was_disconnected: AtomicBool::new(false),
+            topic,
+            qos: config.qos(),
         })
     }
 
-    pub fn publish_values(
+    pub async fn publish_hardware_availability(&self, status: &str) -> Result<()> {
+        self.client
+            .publish(
+                format!("{}/{HARDWARE_NAME}_availability", self.topic),
+                QoS::AtLeastOnce,
+                true,
+                status,
+            )
+            .await
+            .context("Cannot publish hardware availability")
+    }
+
+    pub async fn publish_values(
         &self,
         values: &sdm72_lib::tokio_common::AllValues,
         no_json: bool,
     ) -> Result<()> {
-        if !self.client.is_connected() {
-            if !self.was_disconnected.swap(true, Ordering::SeqCst) {
-                log::warn!("MQTT connection lost! Automatic reconnect is active in the background...");
-            }
-            return Ok(());
-        }
-
-        if self.was_disconnected.swap(false, Ordering::SeqCst) {
-            log::info!("MQTT connection re-established successfully.");
-        }
-
         macro_rules! pub_msg {
             ($label:expr, $val:expr) => {
                 self.client
-                    .publish(paho_mqtt::Message::new(
+                    .publish(
                         format!("{}/{}", self.topic, $label),
-                        $val.to_string(),
                         self.qos,
-                    ))
-                    .with_context(|| "Cannot publish MQTT message")?;
+                        false,
+                        $val.to_string(),
+                    )
+                    .await
+                    .with_context(|| format!("Cannot publish MQTT topic {}", $label))?;
             };
         }
 
@@ -266,13 +221,11 @@ impl MqttPublisher {
         pub_msg!("Frequency", values.frequency);
         pub_msg!("Import_Energy_Active", values.import_energy_active);
         pub_msg!("Export_Energy_Active", values.export_energy_active);
-
         pub_msg!("L1-L2_Voltage", values.l1l2_voltage);
         pub_msg!("L2-L3_Voltage", values.l2l3_voltage);
         pub_msg!("L3-L1_Voltage", values.l3l1_voltage);
         pub_msg!("L-L_average_Voltage", values.ll_average_voltage);
         pub_msg!("Neutral_Current", values.neutral_current);
-
         pub_msg!("Total_Energy_Active", values.total_energy_active);
         pub_msg!("Total_Energy_Reactive", values.total_energy_reactive);
         pub_msg!(
@@ -292,7 +245,6 @@ impl MqttPublisher {
             values.resettable_export_energy_active
         );
         pub_msg!("Net_kWh_Import_-_Export", values.net_kwh);
-
         pub_msg!(
             "Import_Total_Energy_Active",
             values.import_total_energy_active
@@ -304,24 +256,50 @@ impl MqttPublisher {
 
         if !no_json {
             let payload = serde_json::to_string(values)?;
-            let msg =
-                paho_mqtt::Message::new(format!("{}/JSON", self.topic), payload, self.qos);
             self.client
-                .publish(msg)
-                .with_context(|| "Cannot publish MQTT message")?;
+                .publish(format!("{}/JSON", self.topic), self.qos, false, payload)
+                .await
+                .context("Cannot publish MQTT JSON message")?;
         }
-
         Ok(())
     }
+}
 
-    pub fn disconnect(&self) {
-        if self.client.is_connected() {
-            log::info!("Disconnecting from MQTT broker...");
-            if let Err(e) = self.client.disconnect(None) {
-                log::warn!("Failed to disconnect cleanly from MQTT broker: {e}");
-            } else {
-                log::info!("Disconnected cleanly from MQTT broker.");
+fn spawn_event_loop(client: AsyncClient, mut event_loop: EventLoop, topic: String) {
+    tokio::spawn(async move {
+        loop {
+            match event_loop.poll().await {
+                Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                    log::info!("Connected to MQTT broker");
+                    if let Err(error) = client
+                        .publish(
+                            format!("{topic}/availability"),
+                            QoS::AtLeastOnce,
+                            true,
+                            "online",
+                        )
+                        .await
+                    {
+                        log::error!("Failed to publish MQTT availability: {error}");
+                    }
+                    if let Err(error) = client
+                        .publish(
+                            format!("{topic}/{HARDWARE_NAME}_availability"),
+                            QoS::AtLeastOnce,
+                            true,
+                            "unknown",
+                        )
+                        .await
+                    {
+                        log::error!("Failed to initialize hardware availability: {error}");
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    log::warn!("MQTT connection error: {error}; retrying");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
             }
         }
-    }
+    });
 }

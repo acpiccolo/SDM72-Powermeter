@@ -1,16 +1,16 @@
-# MQTT configuration to the broker
-# Copy and modify this file to mqtt.yaml
+# MQTT broker connection
+host: localhost
+port: 1883
+tls: false
 
-# URI to the MQTT broker like: mqtt://localhost:1883
-uri: mqtt://localhost:1883
+# Optional broker credentials
+# username: mqtt_user
+# password: mqtt_password
 
-# User name for authentication
-username: mqtt_broker_user
-
-# Password for authentication
-password: mqtt_broker_password
-
-# QOS (quality of service) to use
-qos: 0
-
+# Base topic for SDM72 meter telemetry
 topic: sdm72
+client_id: sdm72-meter
+
+# Telemetry QoS (0, 1, or 2) and keep-alive interval in seconds
+qos: 0
+keep_alive_secs: 30

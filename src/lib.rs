@@ -4,9 +4,9 @@
 //! This crate provides two main ways to interact with the SDM72 energy meters:
 //!
 //! 1.  **High-Level, Safe Clients**: Stateful, thread-safe clients that are easy
-//!     to share and use in concurrent applications. This is the recommended
-//!     approach for most users. See [`tokio_sync_safe_client::SafeClient`] (blocking)
-//!     and [`tokio_async_safe_client::SafeClient`] (`async`).
+//!     to share and use in concurrent applications. The async client is
+//!     recommended for most users. See [`tokio_async_safe_client::SafeClient`]
+//!     (`async`) and [`tokio_sync_safe_client::SafeClient`] (blocking).
 //!
 //! 2.  **Low-Level, Stateless Functions**: A set of stateless functions that
 //!     directly map to the device's Modbus commands. This API offers maximum
@@ -33,7 +33,7 @@
 //! [dependencies.sdm72]
 //! version = "0.2"
 //! default-features = false
-//! features = ["tokio-tcp-sync", "safe-client-sync"]
+//! features = ["tokio-tcp", "safe-client-async"]
 //! ```
 //!
 //! ### Available Features
@@ -54,25 +54,24 @@
 //!
 //! ## Quick Start
 //!
-//! This example shows how to use the recommended high-level, synchronous `SafeClient`.
+//! This example shows how to use the high-level asynchronous `SafeClient`.
 //!
 //! ```no_run
 //! use sdm72_lib::{
 //!     protocol::Address,
-//!     tokio_sync_safe_client::SafeClient,
+//!     tokio_async_safe_client::SafeClient,
 //! };
-//! use tokio_modbus::client::sync::tcp;
+//! use tokio_modbus::client::tcp;
 //! use tokio_modbus::Slave;
 //! use std::time::Duration;
 //!
-//! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     // Connect to the device and create a stateful, safe client
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let socket_addr = "192.168.1.100:502".parse()?;
-//!     let ctx = tcp::connect_slave(socket_addr, Slave(*Address::default()))?;
+//!     let ctx = tcp::connect_slave(socket_addr, Slave(*Address::default())).await?;
 //!     let mut client = SafeClient::new(ctx);
 //!
-//!     // Use the client to interact with the device
-//!     let values = client.read_all(&Duration::from_millis(100))?;
+//!     let values = client.read_all(&Duration::from_millis(100)).await?;
 //!
 //!     println!("Successfully read values: {:#?}", values);
 //!
