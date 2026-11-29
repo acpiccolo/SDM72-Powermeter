@@ -1,5 +1,7 @@
 use anyhow::{bail, Context, Result};
-use rumqttc::{AsyncClient, Event, EventLoop, Incoming, LastWill, MqttOptions, QoS};
+use rumqttc::{
+    AsyncClient, Broker, Event, EventLoop, Incoming, LastWill, MqttOptions, PublishOptions, QoS,
+};
 use serde::Deserialize;
 use std::{str::FromStr, time::Duration};
 
@@ -23,7 +25,7 @@ pub struct MqttConfig {
     #[serde(default)]
     qos: u8,
     #[serde(default = "default_keep_alive_secs")]
-    keep_alive_secs: u64,
+    keep_alive_secs: u16,
 }
 
 fn default_host() -> String {
@@ -42,7 +44,7 @@ fn default_client_id() -> String {
     "sdm72-meter".to_string()
 }
 
-const fn default_keep_alive_secs() -> u64 {
+const fn default_keep_alive_secs() -> u16 {
     30
 }
 
@@ -96,12 +98,12 @@ impl MqttConfig {
     }
 
     fn mqtt_options(&self) -> MqttOptions {
-        let mut options = MqttOptions::new(&self.client_id, &self.host, self.port);
-        options.set_keep_alive(Duration::from_secs(self.keep_alive_secs));
+        let mut options = MqttOptions::new(&self.client_id, Broker::tcp(&self.host, self.port));
+        options.set_keep_alive(self.keep_alive_secs);
         if self.username.is_some() || self.password.is_some() {
             options.set_credentials(
-                self.username.as_deref().unwrap_or_default(),
-                self.password.as_deref().unwrap_or_default(),
+                self.username.clone().unwrap_or_default(),
+                self.password.clone().unwrap_or_default(),
             );
         }
         if self.tls {
@@ -152,7 +154,9 @@ impl MqttPublisher {
     pub async fn new(config_file: &str) -> Result<Self> {
         let config = MqttConfig::load(config_file).await?;
         let topic = config.topic.clone();
-        let (client, event_loop) = AsyncClient::new(config.mqtt_options(), 10);
+        let (client, event_loop) = AsyncClient::builder(config.mqtt_options())
+            .capacity(10)
+            .build();
         spawn_event_loop(client.clone(), event_loop, topic.clone());
 
         Ok(Self {
@@ -166,9 +170,8 @@ impl MqttPublisher {
         self.client
             .publish(
                 format!("{}/{HARDWARE_NAME}_availability", self.topic),
-                QoS::AtLeastOnce,
-                true,
                 status,
+                PublishOptions::new(QoS::AtLeastOnce).retained(),
             )
             .await
             .context("Cannot publish hardware availability")
@@ -184,9 +187,8 @@ impl MqttPublisher {
                 self.client
                     .publish(
                         format!("{}/{}", self.topic, $label),
-                        self.qos,
-                        false,
                         $val.to_string(),
+                        PublishOptions::new(self.qos),
                     )
                     .await
                     .with_context(|| format!("Cannot publish MQTT topic {}", $label))?;
@@ -257,7 +259,11 @@ impl MqttPublisher {
         if !no_json {
             let payload = serde_json::to_string(values)?;
             self.client
-                .publish(format!("{}/JSON", self.topic), self.qos, false, payload)
+                .publish(
+                    format!("{}/JSON", self.topic),
+                    payload,
+                    PublishOptions::new(self.qos),
+                )
                 .await
                 .context("Cannot publish MQTT JSON message")?;
         }
@@ -274,9 +280,8 @@ fn spawn_event_loop(client: AsyncClient, mut event_loop: EventLoop, topic: Strin
                     if let Err(error) = client
                         .publish(
                             format!("{topic}/availability"),
-                            QoS::AtLeastOnce,
-                            true,
                             "online",
+                            PublishOptions::new(QoS::AtLeastOnce).retained(),
                         )
                         .await
                     {
@@ -285,9 +290,8 @@ fn spawn_event_loop(client: AsyncClient, mut event_loop: EventLoop, topic: Strin
                     if let Err(error) = client
                         .publish(
                             format!("{topic}/{HARDWARE_NAME}_availability"),
-                            QoS::AtLeastOnce,
-                            true,
                             "unknown",
+                            PublishOptions::new(QoS::AtLeastOnce).retained(),
                         )
                         .await
                     {
