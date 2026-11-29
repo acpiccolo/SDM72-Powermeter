@@ -198,8 +198,12 @@ async fn main() -> Result<()> {
         | commandline::Connection::Rtu { command, .. } => command,
     };
 
-    if let commandline::Commands::Daemon { poll_iterval, mode } = command {
-        let interval = delay.max(*poll_iterval);
+    if let commandline::Commands::Daemon {
+        poll_interval,
+        mode,
+    } = command
+    {
+        let interval = delay.max(*poll_interval);
         daemon::run(
             || connect_client(&args.connection, args.timeout),
             mode.clone(),

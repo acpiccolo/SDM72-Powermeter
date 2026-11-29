@@ -81,6 +81,7 @@ sdm72 tcp 192.168.0.222:502 read-all
 ```
 ### Daemon Mode with MQTT
 You can also run the tool as a daemon that publishes data to an MQTT broker.
+Polling defaults to 5 seconds and can be changed with `--poll-interval`.
 
 - **Log to Console:**
   ```sh
@@ -93,27 +94,50 @@ You can also run the tool as a daemon that publishes data to an MQTT broker.
   ```
   If `--mqtt-config` is omitted, `mqtt.yaml` is loaded from the current directory.
 
-### MQTT Configuration (Read-Only Telemetry)
+### MQTT Configuration
 
-The CLI is implemented with Tokio async I/O and uses the pure-Rust `rumqttc` client. MQTT only publishes meter telemetry; it does not subscribe to topics or accept control commands. TLS uses Rustls, so neither the MQTT client nor TLS requires OpenSSL or a C toolchain.
+Copy [`mqtt-example.yaml`](./mqtt-example.yaml) to `mqtt.yaml`; the daemon loads
+that file from the current directory unless `--mqtt-config <PATH>` is supplied.
+The example shows every shared setting. Invalid configuration is reported as an
+error. TLS uses Rustls; the Tokio-based daemon uses the pure-Rust `rumqttc`
+client.
 
-Use `--mqtt-config <PATH>` to select a YAML file; otherwise `mqtt.yaml` in the current directory is loaded. See [`mqtt-example.yaml`](./mqtt-example.yaml) for a complete example:
+The shared settings are `host` (`localhost`), `port` (`1883`), `tls` (`false`),
+optional `username` and `password`, `topic` (`sdm72`), `client_id`
+(`sdm72-meter`), `qos` (`0`, `1`, or `2`; default `0`), and
+`keep_alive_secs` (`30`). Environment overrides are `MQTT_HOST`, `MQTT_PORT`,
+`MQTT_TLS`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`,
+`MQTT_QOS`, and `MQTT_KEEP_ALIVE_SECS`.
 
-```yaml
-host: localhost
-port: 1883
-tls: false
-# username: mqtt_user
-# password: mqtt_password
-topic: sdm72
-client_id: sdm72-meter
-qos: 0
-keep_alive_secs: 30
+All five device daemons use the same retained MQTT contract:
+
+- `<topic>/availability`: daemon status `online`/`offline`, retained at QoS 1;
+  `offline` is also the MQTT Last Will.
+- `<topic>/device/availability`: device status `online`/`offline`/`unknown`,
+  retained at QoS 1.
+- `<topic>/state`: retained at the configured telemetry QoS, with a JSON
+  envelope containing `schema_version`, `device`, `timestamp_unix_ms`, and
+  `values`.
+
+Example envelope shape (`values` contains device-specific readings):
+
+```json
+{
+  "schema_version": 1,
+  "device": "sdm72",
+  "timestamp_unix_ms": 1730000000000,
+  "values": {}
+}
 ```
 
-`host` defaults to `localhost`, `port` to `1883`, `tls` to `false`, `topic` to `sdm72`, `client_id` to `sdm72-meter`, `qos` to `0`, and `keep_alive_secs` to `30`. Username and password are optional. `qos` accepts `0`, `1`, or `2`. Environment variables override the corresponding YAML values: `MQTT_HOST`, `MQTT_PORT`, `MQTT_TLS`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`, `MQTT_QOS`, and `MQTT_KEEP_ALIVE_SECS`.
+#### Device-Specific MQTT Behavior
 
-The daemon keeps running while the broker is unavailable and reconnects automatically. The retained `<topic>/availability` status is `online` after connecting, and the retained Last Will sets it to `offline` after an unexpected disconnect. The meter communication status is published at `<topic>/meter_availability` as retained `true`, `false`, or `unknown`. Treat this meter status as stale whenever `<topic>/availability` is `offline`; its last retained value cannot report changes while the daemon is disconnected. Hardware connection and communication failures also keep the daemon alive and trigger reconnect attempts with backoff up to 30 seconds. Existing measurement topic names and the optional `<topic>/JSON` payload remain unchanged.
+The SDM72 `values` object contains all meter readings. This read-only daemon
+does not subscribe to MQTT control topics. The old individual measurement
+topics, `<topic>/JSON`, and `<topic>/meter_availability` are no longer
+published; migrate consumers to `<topic>/state`. Hardware reconnection uses
+exponential backoff capped at 30 seconds. The global `--no-json` option affects
+console output only; MQTT always publishes the JSON envelope.
 
 ## Library Usage
 The `sdm72_lib` crate provides two main ways to interact with the SDM72 energy meters:

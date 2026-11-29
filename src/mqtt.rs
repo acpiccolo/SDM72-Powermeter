@@ -3,9 +3,12 @@ use rumqttc::{
     AsyncClient, Broker, Event, EventLoop, Incoming, LastWill, MqttOptions, PublishOptions, QoS,
 };
 use serde::Deserialize;
-use std::{str::FromStr, time::Duration};
+use std::{
+    str::FromStr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-const HARDWARE_NAME: &str = "meter";
+const DEVICE_NAME: &str = "sdm72";
 
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +63,27 @@ impl MqttConfig {
             .with_context(|| format!("Cannot read MQTT config from file: {config_file_path:?}"))?;
 
         config.set_env_overrides()?;
+        if config.host.trim().is_empty() {
+            bail!("MQTT host must not be empty");
+        }
+        if config.port == 0 {
+            bail!("MQTT port must be greater than zero");
+        }
+        if config.topic.trim().is_empty()
+            || config.topic.contains('+')
+            || config.topic.contains('#')
+        {
+            bail!("MQTT topic must be non-empty and cannot contain wildcards");
+        }
+        if config.client_id.trim().is_empty() {
+            bail!("MQTT client_id must not be empty");
+        }
+        if config.keep_alive_secs == 0 {
+            bail!("MQTT_KEEP_ALIVE_SECS must be greater than zero");
+        }
+        if config.username.is_none() && config.password.is_some() {
+            bail!("MQTT password requires a username");
+        }
         if config.qos > 2 {
             bail!("MQTT QoS must be 0, 1, or 2");
         }
@@ -166,10 +190,25 @@ impl MqttPublisher {
         })
     }
 
+    pub async fn shutdown(&self) -> Result<()> {
+        self.client
+            .publish(
+                format!("{}/availability", self.topic),
+                "offline",
+                PublishOptions::new(QoS::AtLeastOnce).retained(),
+            )
+            .await
+            .context("Cannot publish daemon availability")?;
+        self.client
+            .disconnect()
+            .await
+            .context("Cannot disconnect from MQTT broker")
+    }
+
     pub async fn publish_hardware_availability(&self, status: &str) -> Result<()> {
         self.client
             .publish(
-                format!("{}/{HARDWARE_NAME}_availability", self.topic),
+                format!("{}/device/availability", self.topic),
                 status,
                 PublishOptions::new(QoS::AtLeastOnce).retained(),
             )
@@ -177,98 +216,31 @@ impl MqttPublisher {
             .context("Cannot publish hardware availability")
     }
 
-    pub async fn publish_values(
-        &self,
-        values: &sdm72_lib::tokio_common::AllValues,
-        no_json: bool,
-    ) -> Result<()> {
-        macro_rules! pub_msg {
-            ($label:expr, $val:expr) => {
-                self.client
-                    .publish(
-                        format!("{}/{}", self.topic, $label),
-                        $val.to_string(),
-                        PublishOptions::new(self.qos),
-                    )
-                    .await
-                    .with_context(|| format!("Cannot publish MQTT topic {}", $label))?;
-            };
-        }
-
-        pub_msg!("L1_Voltage", values.l1_voltage);
-        pub_msg!("L2_Voltage", values.l2_voltage);
-        pub_msg!("L3_Voltage", values.l3_voltage);
-        pub_msg!("L1_Current", values.l1_current);
-        pub_msg!("L2_Current", values.l2_current);
-        pub_msg!("L3_Current", values.l3_current);
-        pub_msg!("L1_Power_Active", values.l1_power_active);
-        pub_msg!("L2_Power_Active", values.l2_power_active);
-        pub_msg!("L3_Power_Active", values.l3_power_active);
-        pub_msg!("L1_Power_Apparent", values.l1_power_apparent);
-        pub_msg!("L2_Power_Apparent", values.l2_power_apparent);
-        pub_msg!("L3_Power_Apparent", values.l3_power_apparent);
-        pub_msg!("L1_Power_Reactive", values.l1_power_reactive);
-        pub_msg!("L2_Power_Reactive", values.l2_power_reactive);
-        pub_msg!("L3_Power_Reactive", values.l3_power_reactive);
-        pub_msg!("L1_Power_Factor", values.l1_power_factor);
-        pub_msg!("L2_Power_Factor", values.l2_power_factor);
-        pub_msg!("L3_Power_Factor", values.l3_power_factor);
-        pub_msg!("L-N_average_Voltage", values.ln_average_voltage);
-        pub_msg!("L-N_average_Current", values.ln_average_current);
-        pub_msg!("Total_Line_Current", values.total_line_current);
-        pub_msg!("Total_Power", values.total_power);
-        pub_msg!("Total_Power_Apparent", values.total_power_apparent);
-        pub_msg!("Total_Power_Reactive", values.total_power_reactive);
-        pub_msg!("Total_Power_Factor", values.total_power_factor);
-        pub_msg!("Frequency", values.frequency);
-        pub_msg!("Import_Energy_Active", values.import_energy_active);
-        pub_msg!("Export_Energy_Active", values.export_energy_active);
-        pub_msg!("L1-L2_Voltage", values.l1l2_voltage);
-        pub_msg!("L2-L3_Voltage", values.l2l3_voltage);
-        pub_msg!("L3-L1_Voltage", values.l3l1_voltage);
-        pub_msg!("L-L_average_Voltage", values.ll_average_voltage);
-        pub_msg!("Neutral_Current", values.neutral_current);
-        pub_msg!("Total_Energy_Active", values.total_energy_active);
-        pub_msg!("Total_Energy_Reactive", values.total_energy_reactive);
-        pub_msg!(
-            "Resettable_Total_Energy_Active",
-            values.resettable_total_energy_active
-        );
-        pub_msg!(
-            "Resettable_Total_Energy_Reactive",
-            values.resettable_total_energy_reactive
-        );
-        pub_msg!(
-            "Resettable_Import_Energy_Active",
-            values.resettable_import_energy_active
-        );
-        pub_msg!(
-            "Resettable_Export_Energy_Active",
-            values.resettable_export_energy_active
-        );
-        pub_msg!("Net_kWh_Import_-_Export", values.net_kwh);
-        pub_msg!(
-            "Import_Total_Energy_Active",
-            values.import_total_energy_active
-        );
-        pub_msg!(
-            "Export_Total_Energy_Active",
-            values.export_total_energy_active
-        );
-
-        if !no_json {
-            let payload = serde_json::to_string(values)?;
-            self.client
-                .publish(
-                    format!("{}/JSON", self.topic),
-                    payload,
-                    PublishOptions::new(self.qos),
-                )
-                .await
-                .context("Cannot publish MQTT JSON message")?;
-        }
-        Ok(())
+    pub async fn publish_values(&self, values: &sdm72_lib::tokio_common::AllValues) -> Result<()> {
+        let payload = state_payload(DEVICE_NAME, serde_json::to_value(values)?)?;
+        self.client
+            .publish(
+                format!("{}/state", self.topic),
+                payload,
+                PublishOptions::new(self.qos).retained(),
+            )
+            .await
+            .context("Cannot publish SDM72 state")
     }
+}
+
+fn state_payload(device: &str, values: serde_json::Value) -> Result<String> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("System clock is before the Unix epoch")?
+        .as_millis() as u64;
+    Ok(serde_json::json!({
+        "schema_version": 1,
+        "device": device,
+        "timestamp_unix_ms": timestamp,
+        "values": values,
+    })
+    .to_string())
 }
 
 fn spawn_event_loop(client: AsyncClient, mut event_loop: EventLoop, topic: String) {
@@ -289,7 +261,7 @@ fn spawn_event_loop(client: AsyncClient, mut event_loop: EventLoop, topic: Strin
                     }
                     if let Err(error) = client
                         .publish(
-                            format!("{topic}/{HARDWARE_NAME}_availability"),
+                            format!("{topic}/device/availability"),
                             "unknown",
                             PublishOptions::new(QoS::AtLeastOnce).retained(),
                         )
@@ -306,4 +278,31 @@ fn spawn_event_loop(client: AsyncClient, mut event_loop: EventLoop, topic: Strin
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mqtt_config_uses_shared_defaults() {
+        let config: MqttConfig = yaml_serde::from_str("").unwrap();
+        assert_eq!(config.host, "localhost");
+        assert_eq!(config.port, 1883);
+        assert!(!config.tls);
+        assert_eq!(config.topic, "sdm72");
+        assert_eq!(config.client_id, "sdm72-meter");
+        assert_eq!(config.qos, 0);
+        assert_eq!(config.keep_alive_secs, 30);
+    }
+
+    #[test]
+    fn shared_state_envelope_contains_device_values_and_timestamp() {
+        let payload = state_payload("sdm72", serde_json::json!({"total_power": 42.0})).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["device"], "sdm72");
+        assert!(value["timestamp_unix_ms"].is_u64());
+        assert_eq!(value["values"]["total_power"], 42.0);
+    }
 }

@@ -19,6 +19,10 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<SafeClient>>,
 {
+    anyhow::ensure!(
+        !interval.is_zero(),
+        "Polling interval must be greater than zero"
+    );
     let mqtt_publisher = match &output {
         commandline::DaemonOutput::Mqtt { mqtt_config } => {
             Some(mqtt::MqttPublisher::new(mqtt_config).await?)
@@ -53,7 +57,7 @@ where
                 }
                 Err(error) => {
                     error!("Cannot connect to SDM72 meter: {error}");
-                    set_hardware_availability(&mqtt_publisher, "false").await;
+                    set_hardware_availability(&mqtt_publisher, "offline").await;
                     if wait_or_shutdown(reconnect_delay, &mut shutdown_signal).await {
                         break;
                     }
@@ -79,7 +83,7 @@ where
         match read_result {
             Ok(values) => {
                 reconnect_delay = Duration::from_secs(1);
-                set_hardware_availability(&mqtt_publisher, "true").await;
+                set_hardware_availability(&mqtt_publisher, "online").await;
                 match &output {
                     commandline::DaemonOutput::Console => {
                         if no_json {
@@ -93,7 +97,7 @@ where
                     }
                     commandline::DaemonOutput::Mqtt { .. } => {
                         if let Some(publisher) = &mqtt_publisher {
-                            if let Err(error) = publisher.publish_values(&values, no_json).await {
+                            if let Err(error) = publisher.publish_values(&values).await {
                                 error!("Failed to publish values to MQTT: {error}");
                             }
                         }
@@ -106,12 +110,18 @@ where
             Err(error) => {
                 error!("Error reading values from device: {error}");
                 client = None;
-                set_hardware_availability(&mqtt_publisher, "false").await;
+                set_hardware_availability(&mqtt_publisher, "offline").await;
                 if wait_or_shutdown(reconnect_delay, &mut shutdown_signal).await {
                     break;
                 }
                 reconnect_delay = (reconnect_delay * 2).min(MAX_RECONNECT_DELAY);
             }
+        }
+    }
+
+    if let Some(publisher) = &mqtt_publisher {
+        if let Err(error) = publisher.shutdown().await {
+            warn!("Failed to shut down MQTT connection cleanly: {error}");
         }
     }
 

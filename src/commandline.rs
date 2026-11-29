@@ -1,8 +1,44 @@
 use crate::mqtt::MqttConfig;
 use clap::{Parser, Subcommand, ValueEnum};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
+use fundu::{CustomDurationParser, CustomTimeUnit, Multiplier, TimeUnit::*};
 use sdm72_lib::protocol as proto;
 use std::{fmt, ops::Deref, time::Duration};
+
+static DURATION_PARSER: std::sync::LazyLock<CustomDurationParser<'static>> =
+    std::sync::LazyLock::new(|| {
+        CustomDurationParser::builder()
+            .time_units(&[
+                CustomTimeUnit::with_default(NanoSecond, &["ns", "nsec", "nanos"]),
+                CustomTimeUnit::with_default(MicroSecond, &["us", "µs", "usec"]),
+                CustomTimeUnit::with_default(MilliSecond, &["ms", "msec", "millis"]),
+                CustomTimeUnit::with_default(Second, &["s", "sec", "secs", "second", "seconds"]),
+                CustomTimeUnit::with_default(Minute, &["m", "min", "mins", "minute", "minutes"]),
+                CustomTimeUnit::with_default(Hour, &["h", "hr", "hrs", "hour", "hours"]),
+                CustomTimeUnit::with_default(Day, &["d", "day", "days"]),
+                CustomTimeUnit::with_default(Week, &["w", "week", "weeks", "wk", "wks"]),
+                CustomTimeUnit::new(
+                    Second,
+                    &["months", "month", "M"],
+                    Some(Multiplier(2_630_016, 0)),
+                ),
+                CustomTimeUnit::new(
+                    Second,
+                    &["years", "year", "yr", "yrs", "y"],
+                    Some(Multiplier(31_557_600, 0)),
+                ),
+            ])
+            .allow_time_unit_delimiter()
+            .parse_multiple(None)
+            .build()
+    });
+
+fn parse_duration(s: &str) -> Result<Duration, String> {
+    let parsed = DURATION_PARSER
+        .parse(s)
+        .map_err(|error| error.to_string())?;
+    Duration::try_from(parsed).map_err(|error| error.to_string())
+}
 
 pub fn parse_address(s: &str) -> Result<proto::Address, String> {
     proto::Address::try_from(clap_num::maybe_hex::<u8>(s)?).map_err(|e| format!("{e}"))
@@ -233,8 +269,8 @@ pub enum Commands {
     /// Daemon mode to read all values of the measured and calculated electrical quantities
     Daemon {
         /// Interval for repeated polling of the values
-        #[arg(value_parser = humantime::parse_duration, short, long, default_value = "2sec")]
-        poll_iterval: Duration,
+        #[arg(value_parser = parse_duration, short, long, default_value = "5sec")]
+        poll_interval: Duration,
 
         #[command(subcommand)]
         mode: DaemonOutput,
@@ -321,7 +357,7 @@ pub struct Args {
     #[command(flatten)]
     pub verbose: Verbosity<InfoLevel>,
 
-    /// Output to stdout not in JSON format
+    /// Print console output as text; MQTT telemetry always uses the JSON state envelope
     #[arg(long, default_value = "false")]
     pub no_json: bool,
 
@@ -330,13 +366,36 @@ pub struct Args {
     pub connection: Connection,
 
     /// Modbus Input/Output operations timeout
-    #[arg(value_parser = humantime::parse_duration, long, default_value = "200ms")]
+    #[arg(value_parser = parse_duration, long, default_value = "200ms")]
     pub timeout: Duration,
 
     // According to Modbus specification:
     // Wait at least 3.5 char between frames
     // However, some USB - RS485 dongles requires at least 10ms to switch between TX and RX, so use a save delay between frames
     /// Delay between multiple modbus commands
-    #[arg(value_parser = humantime::parse_duration, long, default_value = "50ms")]
+    #[arg(value_parser = parse_duration, long, default_value = "50ms")]
     pub delay: Duration,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_human_duration_units_and_compounds() {
+        assert_eq!(parse_duration("5sec").unwrap(), Duration::from_secs(5));
+        assert_eq!(
+            parse_duration("2s 500ms").unwrap(),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(parse_duration("2h30m").unwrap(), Duration::from_secs(9000));
+        assert_eq!(
+            parse_duration("1month").unwrap(),
+            Duration::from_secs(2_630_016)
+        );
+        assert_eq!(
+            parse_duration("1year").unwrap(),
+            Duration::from_secs(31_557_600)
+        );
+    }
 }
