@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/acpiccolo/SDM72-Powermeter/compare/v0.2.4...v0.3.0) - 2026-11-29
+
+### Other
+
+- Change telemetry format to individual measurements
+- replace humantime with fundu
+- update to rumqttc-v4-next
+- migrate to async architecture
+- replace paste
+- *(deps)* update flexi_logger requirement from 0.31 to 0.32
+- *(deps)* bump crate-ci/typos from 1.52.0 to 1.52.2
+
 ## [0.2.4](https://github.com/acpiccolo/SDM72-Powermeter/compare/v0.2.3...v0.2.4) - 2026-11-16
 
 ### Other
