@@ -1,153 +1,122 @@
-use anyhow::Result;
-use log::{error, info, warn};
-use sdm72_lib::tokio_async_safe_client::SafeClient;
-use std::{future::Future, time::Duration};
-use tokio::time::sleep;
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use device_daemon_core::{
+    mqtt::{MqttClient, MqttControlMessage},
+    validate_poll_interval, CommandEffect, ConsoleOutput, DaemonConfig, Device, EitherOutput,
+    OutputFormat, OutputMode,
+};
+use sdm72_lib::{telemetry::Sdm72Snapshot, tokio_async_safe_client::SafeClient};
+use std::time::Duration;
 
-use crate::{commandline, mqtt};
+use crate::config::{self, ResolvedConnection};
 
-const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
+struct Sdm72Device {
+    connection: ResolvedConnection,
+    timeout: Duration,
+    delay: Duration,
+    client: Option<SafeClient>,
+    mqtt_client: Option<MqttClient>,
+    allow_daemon_control: bool,
+    poll_interval: Duration,
+}
 
-pub async fn run<F, Fut>(
-    mut connect: F,
-    output: commandline::DaemonOutput,
+#[async_trait]
+impl Device<MqttControlMessage> for Sdm72Device {
+    type Snapshot = Sdm72Snapshot;
+
+    async fn connect(&mut self) -> Result<()> {
+        self.client = Some(crate::connect_client(&self.connection, self.timeout).await?);
+        if let Some(mqtt) = &self.mqtt_client {
+            if let Err(error) = mqtt
+                .publish_daemon_poll_interval(self.poll_interval.as_secs())
+                .await
+            {
+                log::warn!("Failed to publish daemon poll interval: {error:#}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn poll(&mut self) -> Result<Self::Snapshot> {
+        self.client
+            .as_mut()
+            .context("SDM72 client is not connected")?
+            .read_all(&self.delay)
+            .await
+            .context("Failed to read SDM72 measurements")
+    }
+
+    async fn handle_command(
+        &mut self,
+        command: MqttControlMessage,
+        _connected: bool,
+    ) -> Result<CommandEffect> {
+        let Some(mqtt) = &self.mqtt_client else {
+            return Ok(CommandEffect::Continue);
+        };
+        let Some(command_name) = mqtt.command_name(&command.topic, "daemon") else {
+            return Ok(CommandEffect::Continue);
+        };
+
+        crate::mqtt::handle_daemon_command(
+            mqtt,
+            command_name,
+            &command.payload,
+            self.allow_daemon_control,
+            &mut self.poll_interval,
+        )
+        .await
+    }
+
+    fn poll_interval(&self) -> Option<Duration> {
+        Some(self.poll_interval)
+    }
+}
+
+pub async fn run(
+    connection: &ResolvedConnection,
+    config: &config::Config,
+    mode: OutputMode,
     interval: Duration,
     delay: Duration,
-    no_json: bool,
-) -> Result<()>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<SafeClient>>,
-{
-    anyhow::ensure!(
-        !interval.is_zero(),
-        "Polling interval must be greater than zero"
-    );
-    let mqtt_publisher = match &output {
-        commandline::DaemonOutput::Mqtt { mqtt_config } => {
-            Some(mqtt::MqttPublisher::new(mqtt_config).await?)
+    timeout: Duration,
+    output_format: OutputFormat,
+) -> Result<()> {
+    validate_poll_interval(interval, "poll_interval")?;
+
+    let (output, mqtt_client, commands) = match mode {
+        OutputMode::Console => (
+            EitherOutput::First(ConsoleOutput::new(output_format)),
+            None,
+            None,
+        ),
+        OutputMode::Mqtt => {
+            let setup = crate::mqtt::setup(&config.mqtt, output_format)?;
+            (
+                EitherOutput::Second(setup.output),
+                Some(setup.client),
+                setup.commands,
+            )
         }
-        commandline::DaemonOutput::Console => None,
     };
 
-    let mut shutdown_signal = Box::pin(tokio::signal::ctrl_c());
-    let mut client = None;
-    let mut reconnect_delay = Duration::from_secs(1);
-    info!("Daemon started.");
-
-    loop {
-        if client.is_none() {
-            let connection = tokio::select! {
-                result = connect() => Some(result),
-                signal = &mut shutdown_signal => {
-                    if let Err(error) = signal {
-                        warn!("Failed to listen for shutdown signal: {error}");
-                    }
-                    None
-                }
-            };
-            let Some(connection) = connection else {
-                break;
-            };
-
-            match connection {
-                Ok(connected) => {
-                    info!("Connected to SDM72 meter.");
-                    client = Some(connected);
-                }
-                Err(error) => {
-                    error!("Cannot connect to SDM72 meter: {error}");
-                    set_hardware_availability(&mqtt_publisher, "offline").await;
-                    if wait_or_shutdown(reconnect_delay, &mut shutdown_signal).await {
-                        break;
-                    }
-                    reconnect_delay = (reconnect_delay * 2).min(MAX_RECONNECT_DELAY);
-                    continue;
-                }
-            }
-        }
-
-        let read_result = tokio::select! {
-            result = client.as_mut().expect("client was connected").read_all(&delay) => Some(result),
-            signal = &mut shutdown_signal => {
-                if let Err(error) = signal {
-                    warn!("Failed to listen for shutdown signal: {error}");
-                }
-                None
-            }
-        };
-        let Some(read_result) = read_result else {
-            break;
-        };
-
-        match read_result {
-            Ok(values) => {
-                reconnect_delay = Duration::from_secs(1);
-                set_hardware_availability(&mqtt_publisher, "online").await;
-                match &output {
-                    commandline::DaemonOutput::Console => {
-                        if no_json {
-                            println!("{values}");
-                        } else {
-                            match serde_json::to_string_pretty(&values) {
-                                Ok(json) => println!("{json}"),
-                                Err(error) => error!("Failed to serialize values to JSON: {error}"),
-                            }
-                        }
-                    }
-                    commandline::DaemonOutput::Mqtt { .. } => {
-                        if let Some(publisher) = &mqtt_publisher {
-                            if let Err(error) = publisher.publish_values(&values).await {
-                                error!("Failed to publish values to MQTT: {error}");
-                            }
-                        }
-                    }
-                }
-                if wait_or_shutdown(interval, &mut shutdown_signal).await {
-                    break;
-                }
-            }
-            Err(error) => {
-                error!("Error reading values from device: {error}");
-                client = None;
-                set_hardware_availability(&mqtt_publisher, "offline").await;
-                if wait_or_shutdown(reconnect_delay, &mut shutdown_signal).await {
-                    break;
-                }
-                reconnect_delay = (reconnect_delay * 2).min(MAX_RECONNECT_DELAY);
-            }
-        }
-    }
-
-    if let Some(publisher) = &mqtt_publisher {
-        if let Err(error) = publisher.shutdown().await {
-            warn!("Failed to shut down MQTT connection cleanly: {error}");
-        }
-    }
-
-    info!("Daemon stopped cleanly.");
-    Ok(())
-}
-
-async fn set_hardware_availability(publisher: &Option<mqtt::MqttPublisher>, status: &str) {
-    if let Some(publisher) = publisher {
-        if let Err(error) = publisher.publish_hardware_availability(status).await {
-            error!("Failed to publish hardware availability: {error}");
-        }
-    }
-}
-
-async fn wait_or_shutdown(
-    duration: Duration,
-    shutdown_signal: &mut (impl Future<Output = std::io::Result<()>> + Unpin),
-) -> bool {
-    tokio::select! {
-        _ = sleep(duration) => false,
-        signal = shutdown_signal => {
-            if let Err(error) = signal {
-                warn!("Failed to listen for shutdown signal: {error}");
-            }
-            true
-        }
-    }
+    let device = Sdm72Device {
+        connection: connection.clone(),
+        timeout,
+        delay,
+        client: None,
+        mqtt_client,
+        allow_daemon_control: config.mqtt.allow_daemon_control,
+        poll_interval: interval,
+    };
+    device_daemon_core::run(
+        device,
+        output,
+        commands,
+        DaemonConfig {
+            poll_interval: interval,
+            ..DaemonConfig::default()
+        },
+    )
+    .await
 }

@@ -1,44 +1,10 @@
-use crate::mqtt::MqttConfig;
 use clap::{Parser, Subcommand, ValueEnum};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
-use fundu::{CustomDurationParser, CustomTimeUnit, Multiplier, TimeUnit::*};
+pub use device_daemon_core::service_cli::ServiceAction;
+pub use device_daemon_core::OutputMode;
+pub use device_daemon_core::{duration::parse_duration, OutputFormat};
 use sdm72_lib::protocol as proto;
 use std::{fmt, ops::Deref, time::Duration};
-
-static DURATION_PARSER: std::sync::LazyLock<CustomDurationParser<'static>> =
-    std::sync::LazyLock::new(|| {
-        CustomDurationParser::builder()
-            .time_units(&[
-                CustomTimeUnit::with_default(NanoSecond, &["ns", "nsec", "nanos"]),
-                CustomTimeUnit::with_default(MicroSecond, &["us", "µs", "usec"]),
-                CustomTimeUnit::with_default(MilliSecond, &["ms", "msec", "millis"]),
-                CustomTimeUnit::with_default(Second, &["s", "sec", "secs", "second", "seconds"]),
-                CustomTimeUnit::with_default(Minute, &["m", "min", "mins", "minute", "minutes"]),
-                CustomTimeUnit::with_default(Hour, &["h", "hr", "hrs", "hour", "hours"]),
-                CustomTimeUnit::with_default(Day, &["d", "day", "days"]),
-                CustomTimeUnit::with_default(Week, &["w", "week", "weeks", "wk", "wks"]),
-                CustomTimeUnit::new(
-                    Second,
-                    &["months", "month", "M"],
-                    Some(Multiplier(2_630_016, 0)),
-                ),
-                CustomTimeUnit::new(
-                    Second,
-                    &["years", "year", "yr", "yrs", "y"],
-                    Some(Multiplier(31_557_600, 0)),
-                ),
-            ])
-            .allow_time_unit_delimiter()
-            .parse_multiple(None)
-            .build()
-    });
-
-fn parse_duration(s: &str) -> Result<Duration, String> {
-    let parsed = DURATION_PARSER
-        .parse(s)
-        .map_err(|error| error.to_string())?;
-    Duration::try_from(parsed).map_err(|error| error.to_string())
-}
 
 pub fn parse_address(s: &str) -> Result<proto::Address, String> {
     proto::Address::try_from(clap_num::maybe_hex::<u8>(s)?).map_err(|e| format!("{e}"))
@@ -64,60 +30,46 @@ pub fn parse_backlight_time(s: &str) -> Result<proto::BacklightTime, String> {
         .map_err(|e| format!("{e}"))
 }
 
-fn default_device_name() -> String {
-    if cfg!(target_os = "windows") {
-        String::from("COM1")
-    } else {
-        String::from("/dev/ttyUSB0")
-    }
-}
-
 #[derive(Subcommand, Debug, Clone, PartialEq)]
 pub enum Connection {
-    /// Use Modbus/TCP connection
+    /// Connect via Modbus/TCP
     Tcp {
-        // TCP address (e.g. 192.168.0.222:502)
-        address: String,
+        /// TCP address (e.g. 192.168.0.222:502); defaults to config.yml.
+        #[arg(short, long)]
+        address: Option<String>,
 
-        /// Modbus slave address from 1 to 247
-        #[arg(short, long, default_value_t = proto::Address::default(), value_parser = parse_address)]
-        slave: proto::Address,
+        /// Modbus slave address from 1 to 247; defaults to config.yml.
+        #[arg(short, long, value_parser = parse_address)]
+        slave: Option<proto::Address>,
 
         #[command(subcommand)]
-        command: Commands,
+        command: Option<Commands>,
     },
-    /// Use Modbus/RTU connection
-    Rtu {
-        /// Device
-        #[arg(short, long, default_value_t = default_device_name())]
-        device: String,
+    /// Connect via Modbus RTU over a serial port.
+    Serial {
+        /// Serial device; defaults to config.yml.
+        #[arg(short, long)]
+        device: Option<String>,
 
-        /// Baud rate any of 1200, 2400, 4800, 9600, 19200
-        #[arg(long, default_value_t = proto::BaudRate::default(), value_parser = parse_baud_rate)]
-        baud_rate: proto::BaudRate,
+        /// Baud rate; defaults to config.yml.
+        #[arg(long, value_parser = parse_baud_rate)]
+        baud_rate: Option<proto::BaudRate>,
 
-        /// RS485 address from 1 to 247
-        #[arg(long, default_value_t = proto::Address::default(), value_parser = parse_address)]
-        address: proto::Address,
+        /// RS485 address from 1 to 247; defaults to config.yml.
+        #[arg(long, value_parser = parse_address)]
+        address: Option<proto::Address>,
 
         /// Parity and stop bits of the Modbus RTU protocol for the RS485 serial port.
-        #[arg(long, default_value_t = ParityAndStopBit(proto::ParityAndStopBit::default()))]
-        parity_and_stop_bit: ParityAndStopBit,
+        #[arg(long)]
+        parity_and_stop_bit: Option<ParityAndStopBit>,
 
         #[command(subcommand)]
-        command: Commands,
+        command: Option<Commands>,
     },
-}
-
-#[derive(Subcommand, Debug, Clone, PartialEq)]
-pub enum DaemonOutput {
-    /// Continuously read and print values to the standard output (console).
-    Console,
-    /// Continuously read and publish values to an MQTT Broker
-    Mqtt {
-        /// The configuration file for the MQTT broker
-        #[arg(long, default_value_t = MqttConfig::DEFAULT_CONFIG_FILE.to_string())]
-        mqtt_config: String,
+    /// Manage an operating-system service for this configuration.
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
     },
 }
 
@@ -269,11 +221,24 @@ pub enum Commands {
     /// Daemon mode to read all values of the measured and calculated electrical quantities
     Daemon {
         /// Interval for repeated polling of the values
-        #[arg(value_parser = parse_duration, short, long, default_value = "5sec")]
-        poll_interval: Duration,
+        #[arg(value_parser = parse_duration, short, long)]
+        poll_interval: Option<Duration>,
+        /// Output as a JSON document or as individual values/topics.
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
+        /// Console or MQTT output; defaults to config.yml.
+        #[arg(long, value_enum)]
+        output_mode: Option<OutputMode>,
+    },
 
-        #[command(subcommand)]
-        mode: DaemonOutput,
+    /// Scan the configured serial bus or TCP endpoint for the meter.
+    Scan {
+        /// Highest Modbus address to scan.
+        #[arg(long, default_value_t = proto::Address::MAX)]
+        max_address: u8,
+        /// Skip the confirmation prompt.
+        #[arg(short, long)]
+        force: bool,
     },
 
     /// Read all values of the measured and calculated electrical quantities
@@ -354,48 +319,69 @@ const fn about_text() -> &'static str {
 #[derive(Parser, Debug)]
 #[command(version, about=about_text(), long_about = None)]
 pub struct Args {
+    /// Path to the combined YAML configuration file.
+    #[arg(short, long, global = true, default_value = "config.yml")]
+    pub config: std::path::PathBuf,
+
     #[command(flatten)]
     pub verbose: Verbosity<InfoLevel>,
 
-    /// Print console output as text; MQTT telemetry always uses the JSON state envelope
-    #[arg(long, default_value = "false")]
+    /// Print console output as text; this does not change the MQTT output format
+    #[arg(long, default_value = "false", global = true)]
     pub no_json: bool,
 
-    // Connection type
+    /// Connection type and operation overrides; omitted values use config.yml.
     #[command(subcommand)]
-    pub connection: Connection,
+    pub connection: Option<Connection>,
 
     /// Modbus Input/Output operations timeout
-    #[arg(value_parser = parse_duration, long, default_value = "200ms")]
-    pub timeout: Duration,
+    #[arg(value_parser = parse_duration, long, global = true)]
+    pub timeout: Option<Duration>,
 
     // According to Modbus specification:
     // Wait at least 3.5 char between frames
     // However, some USB - RS485 dongles requires at least 10ms to switch between TX and RX, so use a save delay between frames
     /// Delay between multiple modbus commands
-    #[arg(value_parser = parse_duration, long, default_value = "50ms")]
-    pub delay: Duration,
+    #[arg(value_parser = parse_duration, long, global = true)]
+    pub delay: Option<Duration>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use device_daemon_core::service::{
+        ServiceAction as CoreServiceAction, ServiceScope as CoreServiceScope,
+    };
+    use device_daemon_core::service_cli::{ServiceOptions, ServiceScope};
 
     #[test]
-    fn parses_human_duration_units_and_compounds() {
-        assert_eq!(parse_duration("5sec").unwrap(), Duration::from_secs(5));
+    fn service_status_defaults_to_system_scope_without_a_name() {
+        let args = Args::try_parse_from(["sdm72", "service", "status"]).unwrap();
+        let Some(Connection::Service {
+            action: ServiceAction::Status(options),
+        }) = args.connection
+        else {
+            panic!("expected service status command");
+        };
+        assert_eq!(options.scope, ServiceScope::System);
+        assert_eq!(options.name, None);
+    }
+
+    #[test]
+    fn service_actions_and_scopes_map_to_core_types() {
+        let options = ServiceOptions {
+            name: Some("sdm72".to_owned()),
+            scope: ServiceScope::User,
+            run_as: None,
+        };
+        let cli_action = ServiceAction::Install(options.clone());
+        let (action, mapped_options) = cli_action.as_core_parts();
+        assert_eq!(action, CoreServiceAction::Install);
+        assert_eq!(mapped_options, &options);
+        assert_eq!(ServiceScope::User.into_core_scope(), CoreServiceScope::User);
         assert_eq!(
-            parse_duration("2s 500ms").unwrap(),
-            Duration::from_millis(2500)
-        );
-        assert_eq!(parse_duration("2h30m").unwrap(), Duration::from_secs(9000));
-        assert_eq!(
-            parse_duration("1month").unwrap(),
-            Duration::from_secs(2_630_016)
-        );
-        assert_eq!(
-            parse_duration("1year").unwrap(),
-            Duration::from_secs(31_557_600)
+            ServiceScope::System.into_core_scope(),
+            CoreServiceScope::System
         );
     }
 }

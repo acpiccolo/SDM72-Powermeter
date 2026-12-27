@@ -70,76 +70,78 @@ To list all available commands and their options, run:
 ```sh
 sdm72 --help
 ```
+The tool loads `config.yml` from the current directory by default. Select a
+transport with `serial` or `tcp`; omitted connection values come from the
+configuration file. Use `--config <PATH>` to select another file.
+
 ### Read All Values
 For **RTU Modbus (RS485) connected** devices:
 ```sh
-sdm72 rtu --address 1 --baudrate 9600 read-all
+sdm72 serial --device /dev/ttyUSB0 --address 1 --baud-rate 9600 read-all
 ```
 For **TCP Modbus connected** devices:
 ```sh
-sdm72 tcp 192.168.0.222:502 read-all
+sdm72 tcp --address 192.168.0.222:502 --slave 1 read-all
 ```
-### Daemon Mode with MQTT
-You can also run the tool as a daemon that publishes data to an MQTT broker.
-Polling defaults to 5 seconds and can be changed with `--poll-interval`.
+### Scanning
 
-- **Log to Console:**
-  ```sh
-  sdm72 rtu --address 1 daemon console
-  ```
+The scan command probes the configured serial bus or TCP endpoint, beginning
+with its configured Modbus address and then checking addresses through 247.
+Confirm that only one meter is connected, or use `--force` to skip the prompt:
 
-- **Publish to MQTT:**
-  ```sh
-  sdm72 rtu --address 1 daemon mqtt --mqtt-config /path/to/mqtt.yaml
-  ```
-  If `--mqtt-config` is omitted, `mqtt.yaml` is loaded from the current directory.
+```sh
+sdm72 serial scan --max-address 247
+sdm72 tcp --address 192.168.0.222:502 scan --force
+```
 
-### MQTT Configuration
+### Daemon Mode and MQTT
 
-Copy [`mqtt-example.yaml`](./mqtt-example.yaml) to `mqtt.yaml`; the daemon loads
-that file from the current directory unless `--mqtt-config <PATH>` is supplied.
-The example shows every shared setting. Invalid configuration is reported as an
-error. TLS uses Rustls; the Tokio-based daemon uses the pure-Rust `rumqttc`
-client.
+Daemon mode defaults to the `output` and `daemon` settings in `config.yml`.
+Override the polling interval with `--poll-interval 10s`; select console or MQTT
+with `--output-mode console|mqtt`. Use `--format json|individual` to choose
+structured JSON output or individual values/topics. `--no-json` selects
+individual output for console mode.
 
-The shared settings are `host` (`localhost`), `port` (`1883`), `tls` (`false`),
-optional `username` and `password`, `topic` (`sdm72`), `client_id`
-(`sdm72-meter`), `qos` (`0`, `1`, or `2`; default `0`), and
-`keep_alive_secs` (`30`). Environment overrides are `MQTT_HOST`, `MQTT_PORT`,
-`MQTT_TLS`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`,
-`MQTT_QOS`, and `MQTT_KEEP_ALIVE_SECS`.
+To publish to MQTT, set `output.mode: mqtt` in `config.yml` or use
+`sdm72 serial daemon --output-mode mqtt`. Configure broker settings in the same
+file under `mqtt`. SDM72 device-setting commands are not supported over MQTT;
+set `allow_daemon_control: true` to enable shared daemon commands for changing
+the polling interval or requesting an immediate read. MQTT settings can also be
+overridden with `MQTT_HOST`, `MQTT_PORT`, `MQTT_TLS`, `MQTT_USERNAME`,
+`MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`, `MQTT_QOS`, and
+`MQTT_KEEP_ALIVE`.
 
-All device daemons use the same retained MQTT availability topics:
+The shared settings and their defaults are provided in the tracked
+[`config.yml`](./config.yml). Invalid settings are reported as errors. MQTT
+configuration, TLS, reconnect handling, availability, and telemetry publishing
+use `device-daemon-core`.
 
-- `<topic>/availability`: daemon status `online`/`offline`, retained at QoS 1;
+The daemon uses the shared MQTT status and telemetry topics:
+
+- `<topic>/daemon_state`: daemon status `online`/`offline`, retained at QoS 1;
   `offline` is also the MQTT Last Will.
-- `<topic>/device/availability`: device status `online`/`offline`/`unknown`,
+- `<topic>/device_state`: device status `online`/`offline`/`unknown`,
   retained at QoS 1.
+- `<topic>/telemetry`: retained JSON envelope when `format: json` is selected.
+- `<topic>/telemetry/<field>`: individual measurement when `format: individual`
+  is selected; individual values are not retained.
 
-The four other device daemons publish measurements in a retained JSON envelope
-on `<topic>/state` at the configured telemetry QoS. SDM72 keeps its individual
-measurement topics instead: each value is sent as a scalar payload to
-`<topic>/<MeasurementName>` at the configured QoS, without retaining it.
-
-Example envelope shape (`values` contains device-specific readings):
+The JSON envelope uses the shared `TelemetryEnvelope<T>` type from
+`device-daemon-core` and contains device-specific readings in `values`:
 
 ```json
 {
-  "schema_version": 1,
   "device": "sdm72",
   "timestamp_unix_ms": 1730000000000,
   "values": {}
 }
 ```
 
-#### Device-Specific MQTT Behavior
+The public library exposes `Sdm72Snapshot` for the device-specific `values`
+payload and `Sdm72TelemetryEnvelope` for deserializing the complete MQTT
+envelope.
 
-SDM72 publishes each reading individually using the legacy names, for example
-`<topic>/L1_Voltage` and `<topic>/Total_Power`. It does not publish JSON
-measurements or subscribe to MQTT control topics. On connection it clears any
-previously retained `<topic>/state` payload. Hardware reconnection uses
-exponential backoff capped at 30 seconds. The global `--no-json` option affects
-console output only.
+Hardware reconnects use exponential backoff capped at 30 seconds.
 
 ## Library Usage
 The `sdm72_lib` crate provides two main ways to interact with the SDM72 energy meters:

@@ -124,6 +124,9 @@ pub mod tokio_async;
 ))]
 pub mod tokio_sync_safe_client;
 
+#[cfg(feature = "telemetry")]
+pub mod telemetry;
+
 #[cfg_attr(
     docsrs,
     doc(cfg(all(
