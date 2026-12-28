@@ -26,7 +26,7 @@ pub fn setup(config: &MqttConfig, format: OutputFormat) -> Result<MqttSetup> {
     })
 }
 
-pub async fn handle_daemon_command(
+pub async fn handle_command(
     mqtt: &MqttClient,
     command: &str,
     payload: &[u8],

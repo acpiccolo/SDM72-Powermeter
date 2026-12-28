@@ -3,12 +3,12 @@
 connection:
   # "serial" for RS485, or "tcp" for a Modbus TCP gateway.
   mode: serial
-  # Modbus operation timeout; must be greater than zero.
+  # Operation timeout; must be greater than zero.
   timeout: 3s
-  # Delay between Modbus requests. Serial mode enforces the protocol minimum.
+  # Delay between requests. Serial mode enforces the protocol minimum.
   delay: 100ms
   tcp:
-    # Numeric socket address in host:port form.
+    # Socket address in host:port form.
     address: 127.0.0.1:502
     # Modbus slave ID; valid range: 1..=247.
     slave: 1
@@ -17,7 +17,6 @@ connection:
     # Uncomment exactly one only to use a different device:
     # device: /dev/ttyUSB0
     # device: COM1
-    # Serial baud rate; minimum: 1, maximum depends on the OS/adapter.
     # Modbus slave ID; valid range: 1..=247.
     address: 1
     # Supported rates: 1200, 2400, 4800, 9600, or 19200.
@@ -33,7 +32,7 @@ daemon:
 output:
   # Daemon output destination: "console" or "mqtt".
   mode: console
-  # Output encoding: "json" or individual values/topics.
+  # Output encoding: "json" or "individual" values/topics.
   format: json
 
 mqtt:
@@ -56,6 +55,14 @@ mqtt:
   keep_alive: 30s
   # Permit daemon interval/read-now commands.
   allow_daemon_control: false
+
+# MQTT topics:
+# - <topic>/daemon_state and <topic>/device_state: retained availability.
+# - <topic>/telemetry: retained JSON state; individual format publishes leaves
+#   below <topic>/telemetry/<path>.
+# - <topic>/command/daemon/: poll interval and immediate-read commands when
+#   allow_daemon_control is enabled.
+# - <topic>/command/result: result for accepted or rejected commands.
 
 # MQTT settings can also be overridden with MQTT_HOST, MQTT_PORT, MQTT_TLS,
 # MQTT_USERNAME, MQTT_PASSWORD, MQTT_TOPIC, MQTT_CLIENT_ID, MQTT_QOS,

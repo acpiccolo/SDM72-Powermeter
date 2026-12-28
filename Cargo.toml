@@ -84,7 +84,7 @@ clap-num = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
 serde = { version = "1", default-features = false, optional = true }
 
-device-daemon-core = { version = "0.0.3", features = ["logging", "serial-scan", "service-cli"], optional = true }
+device-daemon-core = { version = "0.0.4", features = ["logging", "modbus", "serial-scan", "service-cli"], optional = true }
 yaml_serde = { version = "0.10", optional = true }
 
 [dev-dependencies]

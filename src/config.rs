@@ -1,9 +1,22 @@
-use anyhow::{bail, Context, Result};
-use device_daemon_core::{duration::deserialize_duration, validate_poll_interval, MqttConfig};
-pub use device_daemon_core::{OutputFormat, OutputMode};
+use anyhow::{bail, Result};
+pub use device_daemon_core::config::{
+    ConnectionMode, DaemonConfig, OutputConfig, ResolvedConnection as CoreResolvedConnection,
+    TcpConfig,
+};
+use device_daemon_core::{
+    config::{
+        load_yaml_config, resolve_connection, validate_modbus_address, ConnectionOverrides,
+        SerialDefaults,
+    },
+    duration::deserialize_duration,
+    MqttConfig,
+};
+pub use device_daemon_core::{validate_poll_interval, OutputMode};
 use sdm72_lib::protocol as proto;
 use serde::Deserialize;
 use std::{path::Path, time::Duration};
+
+pub const DEFAULT_CONFIG_FILE: &str = "config.yml";
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -16,12 +29,7 @@ pub struct Config {
 
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        log::info!("Loading configuration from {}", path.display());
-        let contents = std::fs::read_to_string(path)
-            .with_context(|| format!("Cannot read configuration file {}", path.display()))?;
-        let mut config: Self = yaml_serde::from_str(&contents)
-            .with_context(|| format!("Cannot parse configuration file {}", path.display()))?;
+        let mut config: Self = load_yaml_config(path)?;
         config.mqtt.apply_env_overrides()?;
         config.validate()?;
         Ok(config)
@@ -43,60 +51,79 @@ impl Config {
     ) -> Result<(ResolvedConnection, Option<crate::commandline::Commands>)> {
         use crate::commandline::Connection;
 
+        let serial = SerialDefaults {
+            device: &self.connection.serial.device,
+            baud_rate: self.connection.serial.baud_rate,
+            address: self.connection.serial.address,
+        };
+        let default_framing = self.connection.serial.parity_and_stop_bit.into();
+
         match cli_connection {
             Some(Connection::Tcp {
                 address,
                 slave,
                 command,
-            }) => Ok((
-                ResolvedConnection::Tcp {
-                    address: parse_tcp_address(
-                        address.as_deref().unwrap_or(&self.connection.tcp.address),
-                    )?,
-                    slave: slave.unwrap_or(proto::Address::try_from(self.connection.tcp.slave)?),
-                },
-                command,
-            )),
+            }) => {
+                let overrides =
+                    ConnectionOverrides::from_tcp(address.as_deref(), slave.map(|value| *value));
+                let resolved = resolve_connection(
+                    ConnectionMode::Tcp,
+                    &self.connection.tcp,
+                    serial,
+                    overrides,
+                    default_framing,
+                    |address| Ok(proto::Address::try_from(address)?),
+                    |baud_rate| Ok(proto::BaudRate::try_from(baud_rate)?),
+                )?;
+                Ok((resolved, command))
+            }
             Some(Connection::Serial {
                 device,
                 baud_rate,
                 address,
                 parity_and_stop_bit,
                 command,
-            }) => Ok((
-                ResolvedConnection::Serial {
-                    device: device.unwrap_or_else(|| self.connection.serial.device.clone()),
-                    baud_rate: baud_rate
-                        .unwrap_or(proto::BaudRate::try_from(self.connection.serial.baud_rate)?),
-                    address: address
-                        .unwrap_or(proto::Address::try_from(self.connection.serial.address)?),
-                    parity_and_stop_bit: parity_and_stop_bit
-                        .map(|value| *value)
-                        .unwrap_or_else(|| self.connection.serial.parity_and_stop_bit.into()),
-                },
-                command,
-            )),
+            }) => {
+                let framing = parity_and_stop_bit
+                    .map(|value| *value)
+                    .unwrap_or(default_framing);
+                let overrides = ConnectionOverrides::from_serial(
+                    device.as_deref(),
+                    baud_rate.map(|value| u16::from(&value)),
+                    address.map(|value| *value),
+                );
+                let resolved = resolve_connection(
+                    ConnectionMode::Serial,
+                    &self.connection.tcp,
+                    serial,
+                    overrides,
+                    framing,
+                    |address| Ok(proto::Address::try_from(address)?),
+                    |baud_rate| Ok(proto::BaudRate::try_from(baud_rate)?),
+                )?;
+                Ok((resolved, command))
+            }
             Some(Connection::Service { .. }) => {
                 bail!("Service commands do not open a Modbus connection")
             }
             None => {
-                let connection = match self.connection.mode {
-                    ConnectionMode::Tcp => ResolvedConnection::Tcp {
-                        address: parse_tcp_address(&self.connection.tcp.address)?,
-                        slave: proto::Address::try_from(self.connection.tcp.slave)?,
-                    },
-                    ConnectionMode::Serial => ResolvedConnection::Serial {
-                        device: self.connection.serial.device.clone(),
-                        baud_rate: proto::BaudRate::try_from(self.connection.serial.baud_rate)?,
-                        address: proto::Address::try_from(self.connection.serial.address)?,
-                        parity_and_stop_bit: self.connection.serial.parity_and_stop_bit.into(),
-                    },
-                };
-                Ok((connection, None))
+                let resolved = resolve_connection(
+                    self.connection.mode,
+                    &self.connection.tcp,
+                    serial,
+                    ConnectionOverrides::default(),
+                    default_framing,
+                    |address| Ok(proto::Address::try_from(address)?),
+                    |baud_rate| Ok(proto::BaudRate::try_from(baud_rate)?),
+                )?;
+                Ok((resolved, None))
             }
         }
     }
 }
+
+pub type ResolvedConnection =
+    CoreResolvedConnection<proto::Address, proto::BaudRate, proto::ParityAndStopBit>;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -130,43 +157,14 @@ impl ConnectionConfig {
         if self.tcp.address.trim().is_empty() {
             bail!("connection.tcp.address must not be empty");
         }
-        validate_address(self.tcp.slave, "connection.tcp.slave")?;
+        validate_modbus_address(self.tcp.slave, false, "connection.tcp.slave")?;
         if self.serial.device.trim().is_empty() {
             bail!("connection.serial.device must not be empty");
         }
-        if self.serial.baud_rate != 1200
-            && self.serial.baud_rate != 2400
-            && self.serial.baud_rate != 4800
-            && self.serial.baud_rate != 9600
-            && self.serial.baud_rate != 19200
-        {
+        if !matches!(self.serial.baud_rate, 1200 | 2400 | 4800 | 9600 | 19200) {
             bail!("connection.serial.baud_rate must be one of 1200, 2400, 4800, 9600, or 19200");
         }
-        validate_address(self.serial.address, "connection.serial.address")
-    }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ConnectionMode {
-    Tcp,
-    #[default]
-    Serial,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct TcpConfig {
-    pub address: String,
-    pub slave: u8,
-}
-
-impl Default for TcpConfig {
-    fn default() -> Self {
-        Self {
-            address: "127.0.0.1:502".to_owned(),
-            slave: 1,
-        }
+        validate_modbus_address(self.serial.address, false, "connection.serial.address")
     }
 }
 
@@ -215,81 +213,10 @@ impl From<SerialParity> for proto::ParityAndStopBit {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct DaemonConfig {
-    #[serde(deserialize_with = "deserialize_duration")]
-    pub poll_interval: Duration,
-}
-
-impl Default for DaemonConfig {
-    fn default() -> Self {
-        Self {
-            poll_interval: Duration::from_secs(5),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct OutputConfig {
-    pub mode: OutputMode,
-    pub format: OutputFormat,
-}
-
-impl Default for OutputConfig {
-    fn default() -> Self {
-        Self {
-            mode: OutputMode::Console,
-            format: OutputFormat::Json,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum ResolvedConnection {
-    Tcp {
-        address: std::net::SocketAddr,
-        slave: proto::Address,
-    },
-    Serial {
-        device: String,
-        baud_rate: proto::BaudRate,
-        address: proto::Address,
-        parity_and_stop_bit: proto::ParityAndStopBit,
-    },
-}
-
-impl ResolvedConnection {
-    pub fn baud_rate(&self) -> Option<proto::BaudRate> {
-        match self {
-            Self::Tcp { .. } => None,
-            Self::Serial { baud_rate, .. } => Some(*baud_rate),
-        }
-    }
-}
-
-fn parse_tcp_address(address: &str) -> Result<std::net::SocketAddr> {
-    address
-        .parse()
-        .with_context(|| format!("Cannot parse TCP address '{address}'"))
-}
-
-fn validate_address(address: u8, name: &str) -> Result<()> {
-    if (proto::Address::MIN..=proto::Address::MAX).contains(&address) {
-        Ok(())
-    } else {
-        bail!(
-            "{name} must be in range {}..={}, got {address}",
-            proto::Address::MIN,
-            proto::Address::MAX
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use device_daemon_core::OutputFormat;
 
     #[test]
     fn parses_combined_configuration_and_defaults() {

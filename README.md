@@ -13,7 +13,9 @@ This repository contains a Rust library and a command-line tool for interacting 
 - [Technical Documentation](#technical-documentation)
 - [Technical Specifications](#technical-specifications)
 - [Installation & Compilation](#installation--compilation)
+- [Configuration](#configuration)
 - [Command-Line Usage](#command-line-usage)
+- [Operating-System Service](#operating-system-service)
 - [Library Usage](#library-usage)
 - [Cargo Features](#cargo-features)
 - [License](#license)
@@ -64,17 +66,46 @@ Ensure you have the following dependencies installed before proceeding:
    ```
    This installs `sdm72` to `$HOME/.cargo/bin`, making it accessible from anywhere.
 
+## Configuration
+
+Runtime settings live in the tracked [`config.yml`](./config.yml). Select another
+file with `--config <PATH>` or `-c <PATH>`. CLI options override values in the
+file. Invalid configuration is reported as an error. TLS uses Rustls, and the
+daemon keeps running if the broker is unavailable and reconnects automatically.
+
+### config.yml Reference
+
+The file contains four top-level sections:
+
+| Section | Keys | Defaults |
+|---|---|---|
+| `connection` | `mode`, `timeout`, `delay`, `tcp.address`, `tcp.slave`, `serial.device`, `serial.address`, `serial.baud_rate`, `serial.parity_and_stop_bit` | `mode: serial`, `timeout: 3s`, `delay: 100ms`, `tcp.address: 127.0.0.1:502`, `tcp.slave: 1`, `/dev/ttyUSB0` (Linux) or `COM1` (Windows), `serial.address: 1`, `serial.baud_rate: 9600`, `serial.parity_and_stop_bit: no_parity_one_stop_bit` |
+| `daemon` | `poll_interval` | `5s` (valid range: `1s..=24h`) |
+| `output` | `mode`, `format` | `mode: console`, `format: json` |
+| `mqtt` | `host`, `port`, `tls`, `username`, `password`, `topic`, `client_id`, `qos`, `keep_alive`, `allow_daemon_control` | `localhost`, `1883`, `false`, none, `sdm72`, `sdm72-meter`, `0`, `30s`, `false` |
+
+Duration values use human-readable units such as `3s`, `100ms`, or `5m`.
+`allow_control` must remain `false` because SDM72 device-setting commands are
+not supported over MQTT.
+
+### Environment Overrides
+
+MQTT settings can be overridden with `MQTT_HOST`, `MQTT_PORT`, `MQTT_TLS`,
+`MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`, `MQTT_QOS`,
+`MQTT_KEEP_ALIVE`, `MQTT_KEEP_ALIVE_SECS`, and `MQTT_ALLOW_DAEMON_CONTROL`.
+`MQTT_KEEP_ALIVE_SECS` remains a backward-compatible seconds-only override.
+Services use the saved config file and do not inherit the environment of the
+shell that installed them.
+
 ## Command-Line Usage
-### View Available Commands
-To list all available commands and their options, run:
-```sh
-sdm72 --help
-```
+
 The tool loads `config.yml` from the current directory by default. Select a
 transport with `serial` or `tcp`; omitted connection values come from the
-configuration file. Use `--config <PATH>` to select another file.
+configuration file. Running `sdm72` without a connection subcommand starts the
+daemon using the configured connection, output mode, and format. To list all
+available commands and their options, run `sdm72 --help`.
 
-### Read All Values
+### Connection Methods
 For **RTU Modbus (RS485) connected** devices:
 ```sh
 sdm72 serial --device /dev/ttyUSB0 --address 1 --baud-rate 9600 read-all
@@ -83,6 +114,27 @@ For **TCP Modbus connected** devices:
 ```sh
 sdm72 tcp --address 192.168.0.222:502 --slave 1 read-all
 ```
+Connection overrides include `--device`, `--address`, `--baud-rate`,
+`--parity-and-stop-bit` for serial, and `--address`/`--slave` for TCP. Global
+options include `--timeout`, `--delay`, and `--no-json`.
+
+### Available Commands
+- `read-all`: Read all meter values.
+- `read-all-settings`: Read all configuration settings.
+- `password <PASSWORD>`: Set the meter authorization password.
+- `set-wiring-type <TYPE>`: Set the wiring type (`1p2w` or `3p4w`).
+- `set-parity-and-stop-bit <VALUE>`: Set parity and stop bits.
+- `set-baud-rate <RATE>`: Set the serial baud rate.
+- `set-address <ADDRESS>`: Set the Modbus address.
+- `set-pulse-constant <VALUE>`: Set the pulse constant.
+- `set-password <PASSWORD>`: Change the authorization password.
+- `set-auto-scroll-time <SECONDS>`: Set the display auto-scroll time.
+- `set-backlight-time <MINUTES>`: Set the display backlight time.
+- `set-pulse-energy-type <TYPE>`: Set the pulse energy type.
+- `reset-historical-data`: Reset historical energy data.
+- `daemon`: Run the polling daemon (see below).
+- `scan`: Probe the bus or TCP endpoint for a meter.
+
 ### Scanning
 
 The scan command probes the configured serial bus or TCP endpoint, beginning
@@ -102,32 +154,33 @@ with `--output-mode console|mqtt`. Use `--format json|individual` to choose
 structured JSON output or individual values/topics. `--no-json` selects
 individual output for console mode.
 
-To publish to MQTT, set `output.mode: mqtt` in `config.yml` or use
-`sdm72 serial daemon --output-mode mqtt`. Configure broker settings in the same
-file under `mqtt`. SDM72 device-setting commands are not supported over MQTT;
-set `allow_daemon_control: true` to enable shared daemon commands for changing
-the polling interval or requesting an immediate read. MQTT settings can also be
-overridden with `MQTT_HOST`, `MQTT_PORT`, `MQTT_TLS`, `MQTT_USERNAME`,
-`MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`, `MQTT_QOS`, and
-`MQTT_KEEP_ALIVE`.
+```sh
+sdm72 serial daemon --poll-interval 10s --output-mode console
+sdm72 serial daemon --output-mode mqtt
+```
 
-The shared settings and their defaults are provided in the tracked
-[`config.yml`](./config.yml). Invalid settings are reported as errors. MQTT
-configuration, TLS, reconnect handling, availability, and telemetry publishing
-use `device-daemon-core`.
+If communication is lost, the daemon reconnects with exponential backoff capped
+at 30 seconds.
 
-The daemon uses the shared MQTT status and telemetry topics:
+#### MQTT Topic Contract
+
+The daemon uses the shared MQTT topics:
 
 - `<topic>/daemon_state`: daemon status `online`/`offline`, retained at QoS 1;
   `offline` is also the MQTT Last Will.
 - `<topic>/device_state`: device status `online`/`offline`/`unknown`,
   retained at QoS 1.
+- `<topic>/daemon_config/poll_interval_secs`: current effective poll interval
+  in seconds, retained at QoS 1.
 - `<topic>/telemetry`: retained JSON envelope when `format: json` is selected.
 - `<topic>/telemetry/<field>`: individual measurement when `format: individual`
   is selected; individual values are not retained.
+- `<topic>/command/daemon/`: daemon controls when `allow_daemon_control` is
+  enabled.
+- `<topic>/command/result`: JSON command result.
 
-The JSON envelope uses the shared `TelemetryEnvelope<T>` type from
-`device-daemon-core` and contains device-specific readings in `values`:
+The JSON envelope uses the shared `TelemetryEnvelope<T>` type and contains
+device-specific readings in `values`:
 
 ```json
 {
@@ -141,9 +194,45 @@ The public library exposes `Sdm72Snapshot` for the device-specific `values`
 payload and `Sdm72TelemetryEnvelope` for deserializing the complete MQTT
 envelope.
 
-Hardware reconnects use exponential backoff capped at 30 seconds.
+#### Device-Specific MQTT Behavior
+
+SDM72 is read-only. Device-setting commands are not supported over MQTT and
+`allow_control` must remain `false`; only shared daemon controls are available.
+The `values` object contains the meter readings.
+
+#### Daemon Control Commands
+
+Daemon control is opt-in with `allow_daemon_control: true` (default: `false`).
+When enabled, the daemon subscribes to `<topic>/command/daemon/#`:
+
+- `<topic>/command/daemon/poll_interval_secs/set`: plain integer seconds or
+  JSON `{"seconds": 30, "request_id": "poll-1"}`; valid values are 1 second
+  through 24 hours.
+- `<topic>/command/daemon/read_now`: an empty payload or JSON object such as
+  `{"request_id": "read-1"}` requests an immediate read.
+
+Results are published to `<topic>/command/result`; read requests receive
+`accepted`, while interval changes receive `applied`. Retained command
+messages are ignored. Restrict broker access with authentication and ACLs.
+
+## Operating-System Service
+
+The shared service manager supports `service install`, `uninstall`, `start`,
+`stop`, `status`, and `list`. For example:
+
+```sh
+sdm72 --config /etc/sdm72/config.yml service install --run-as sdm72
+sdm72 service status
+```
+
+Service scope defaults to `system`; system-wide installation requires an
+explicit non-root account with `--run-as`. Use `--scope user` for a user
+service. Installing a service uses the selected configuration file and its
+directory as the service working directory. `service status` without `--name`
+lists matching instances.
 
 ## Library Usage
+
 The `sdm72_lib` crate provides two main ways to interact with the SDM72 energy meters:
 
 1.  **High-Level, Safe Clients**: Stateful, thread-safe clients that are easy to share and use in concurrent applications. This is the recommended approach for most users. See `tokio_sync_safe_client::SafeClient` (blocking) and `tokio_async_safe_client::SafeClient` (`async`).
@@ -189,6 +278,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Quick Start: Asynchronous Client
+
+```rust
+use sdm72_lib::{
+    protocol::Address,
+    tokio_async_safe_client::SafeClient,
+};
+use tokio_modbus::client::tcp;
+use tokio_modbus::Slave;
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let socket_addr = "192.168.1.100:502".parse()?;
+    let ctx = tcp::connect_slave(socket_addr, Slave(*Address::default())).await?;
+    let mut client = SafeClient::new(ctx);
+
+    let values = client.read_all(&Duration::from_millis(100)).await?;
+    println!("Successfully read values: {:#?}", values);
+
+    Ok(())
+}
+```
+
 ## Cargo Features
 
 This crate uses a feature-based system to minimize dependencies. When using it as a library, you should disable default features and select only the components you need.
@@ -207,6 +320,7 @@ This crate uses a feature-based system to minimize dependencies. When using it a
 
 ### Utility Features
 - **`serde`**: Implements `serde::Serialize` and `serde::Deserialize` for protocol structs.
+- **`telemetry`**: Exposes the public `telemetry` module with MQTT payload types without daemon dependencies.
 - **`bin-dependencies`**: All features required to build the `sdm72` binary.
 
 ## License

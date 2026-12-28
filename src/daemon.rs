@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use device_daemon_core::{
     mqtt::{MqttClient, MqttControlMessage},
-    validate_poll_interval, CommandEffect, ConsoleOutput, DaemonConfig, Device, EitherOutput,
-    OutputFormat, OutputMode,
+    validate_poll_interval, CommandEffect, ConsoleOutput, DaemonConfig as CoreDaemonConfig, Device,
+    EitherOutput, OutputFormat, OutputMode,
 };
 use sdm72_lib::{telemetry::Sdm72Snapshot, tokio_async_safe_client::SafeClient};
 use std::time::Duration;
@@ -25,7 +25,7 @@ impl Device<MqttControlMessage> for Sdm72Device {
     type Snapshot = Sdm72Snapshot;
 
     async fn connect(&mut self) -> Result<()> {
-        self.client = Some(crate::connect_client(&self.connection, self.timeout).await?);
+        self.client = Some(crate::connect_context(&self.connection, self.timeout).await?);
         if let Some(mqtt) = &self.mqtt_client {
             if let Err(error) = mqtt
                 .publish_daemon_poll_interval(self.poll_interval.as_secs())
@@ -58,7 +58,7 @@ impl Device<MqttControlMessage> for Sdm72Device {
             return Ok(CommandEffect::Continue);
         };
 
-        crate::mqtt::handle_daemon_command(
+        crate::mqtt::handle_command(
             mqtt,
             command_name,
             &command.payload,
@@ -113,9 +113,9 @@ pub async fn run(
         device,
         output,
         commands,
-        DaemonConfig {
+        CoreDaemonConfig {
             poll_interval: interval,
-            ..DaemonConfig::default()
+            ..CoreDaemonConfig::default()
         },
     )
     .await

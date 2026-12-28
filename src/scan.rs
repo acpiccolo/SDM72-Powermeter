@@ -1,15 +1,12 @@
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use device_daemon_core::{
-    minimum_modbus_rtu_delay,
-    scan::{
-        self, AddressPlan, ConfigureResult, FlowControl, Parity, ScanProfile, SerialProbe,
-        SerialSettings,
-    },
+    minimum_modbus_rtu_delay, modbus,
+    scan::{self, AddressPlan, ConfigureResult, Parity, ScanProfile, SerialProbe, SerialSettings},
     tcp_scan::{self, TcpProbe, TcpScanProfile},
 };
 use sdm72_lib::{protocol as proto, tokio_async::SDM72};
-use std::{io::Write, time::Duration};
+use std::time::Duration;
 use tokio_modbus::{client::Context as ModbusContext, prelude::SlaveContext, Slave};
 
 use crate::config::ResolvedConnection;
@@ -41,7 +38,7 @@ pub async fn run(
             device,
             baud_rate,
             address,
-            parity_and_stop_bit,
+            framing,
         } => {
             if !confirm_single_device(force, "RS485 bus").await? {
                 println!("Serial scan aborted.");
@@ -51,7 +48,7 @@ pub async fn run(
                 device,
                 *baud_rate,
                 *address,
-                *parity_and_stop_bit,
+                *framing,
                 max_address,
                 timeout,
                 delay,
@@ -81,13 +78,7 @@ async fn scan_tcp(
     timeout: Duration,
     delay: Duration,
 ) -> Result<()> {
-    let context = tokio::time::timeout(
-        timeout,
-        tokio_modbus::client::tcp::connect_slave(socket_addr, Slave(*default_address)),
-    )
-    .await
-    .context("Timed out connecting to the TCP endpoint for scanning")?
-    .with_context(|| format!("Cannot connect to TCP endpoint {socket_addr}"))?;
+    let context = modbus::connect_tcp(socket_addr, *default_address, timeout).await?;
     let profile = TcpScanProfile {
         default_address: Some(*default_address),
         broadcast_address: None,
@@ -150,11 +141,13 @@ async fn scan_serial(
     let profile = ScanProfile {
         default_serial,
         supported_serial,
-        addresses: AddressPlan {
-            default: Some(*default_address),
-            broadcast: None,
-            addresses: (proto::Address::MIN..=max_address).collect(),
-        },
+        addresses: AddressPlan::from_range(
+            proto::Address::MIN,
+            max_address,
+            Some(*default_address),
+            None,
+            &[],
+        ),
         operation_timeout: timeout,
         delay_between_probes: delay.max(minimum_delay),
         stop_after_first_match: true,
@@ -196,10 +189,7 @@ impl TcpProbe for Sdm72TcpProbe {
     type Match = u32;
 
     async fn probe(&mut self, address: u8) -> Result<Option<Self::Match>> {
-        print!("Checking Modbus address {address} ... ");
-        std::io::stdout()
-            .flush()
-            .context("Failed to flush scan progress")?;
+        scan::print_probe_progress(format_args!("Checking Modbus address {address} ... "))?;
         self.context.set_slave(Slave(address));
         match read_identity(&mut self.context).await {
             Ok(serial_number) => {
@@ -208,7 +198,7 @@ impl TcpProbe for Sdm72TcpProbe {
             }
             Err(error) => {
                 log::debug!("No SDM72 response at TCP address {address}: {error:#}");
-                println!("no response.");
+                scan::print_no_response();
                 Ok(None)
             }
         }
@@ -226,55 +216,15 @@ impl SerialProbe for Sdm72SerialProbe {
 
     async fn configure(&mut self, settings: SerialSettings) -> Result<ConfigureResult> {
         self.context = None;
-        let builder = tokio_serial::new(&self.device, settings.baud_rate)
-            .data_bits(tokio_serial::DataBits::Eight)
-            .parity(match settings.parity {
-                Parity::None => tokio_serial::Parity::None,
-                Parity::Even => tokio_serial::Parity::Even,
-                Parity::Odd => tokio_serial::Parity::Odd,
-            })
-            .stop_bits(match settings.stop_bits {
-                1 => tokio_serial::StopBits::One,
-                2 => tokio_serial::StopBits::Two,
-                _ => return Ok(ConfigureResult::Unsupported),
-            })
-            .flow_control(tokio_serial::FlowControl::None);
-        let device = self.device.clone();
-        let serial =
-            tokio::task::spawn_blocking(move || tokio_serial::SerialStream::open(&builder))
-                .await
-                .context("Failed while opening the serial scan device")?;
-        let serial = match serial {
-            Ok(serial) => serial,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    tokio_serial::ErrorKind::InvalidInput
-                        | tokio_serial::ErrorKind::Io(
-                            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
-                        )
-                ) =>
-            {
-                log::debug!(
-                    "Serial adapter does not support {} baud settings: {error}",
-                    settings.baud_rate
-                );
-                return Ok(ConfigureResult::Unsupported);
-            }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Cannot open serial scan device {device}"));
-            }
+        let Some(serial) = scan::open_serial_port(&self.device, settings).await? else {
+            return Ok(ConfigureResult::Unsupported);
         };
         self.context = Some(tokio_modbus::client::rtu::attach_slave(serial, Slave(1)));
         Ok(ConfigureResult::Ready)
     }
 
     async fn probe(&mut self, address: u8) -> Result<Option<Self::Match>> {
-        print!("Checking Modbus address {address} ... ");
-        std::io::stdout()
-            .flush()
-            .context("Failed to flush scan progress")?;
+        scan::print_probe_progress(format_args!("Checking Modbus address {address} ... "))?;
         let context = self
             .context
             .as_mut()
@@ -287,7 +237,7 @@ impl SerialProbe for Sdm72SerialProbe {
             }
             Err(error) => {
                 log::debug!("No SDM72 response at serial address {address}: {error:#}");
-                println!("no response.");
+                scan::print_no_response();
                 Ok(None)
             }
         }
@@ -299,7 +249,7 @@ async fn read_identity(context: &mut ModbusContext) -> Result<u32> {
     Ok(*serial_number)
 }
 
-fn serial_settings(
+pub(crate) fn serial_settings(
     baud_rate: proto::BaudRate,
     parity_and_stop_bit: proto::ParityAndStopBit,
 ) -> SerialSettings {
@@ -309,11 +259,5 @@ fn serial_settings(
         proto::ParityAndStopBit::OddParityOneStopBit => (Parity::Odd, 1),
         proto::ParityAndStopBit::NoParityTwoStopBits => (Parity::None, 2),
     };
-    SerialSettings {
-        baud_rate: u16::from(&baud_rate) as u32,
-        data_bits: 8,
-        parity,
-        stop_bits,
-        flow_control: FlowControl::None,
-    }
+    SerialSettings::new(u16::from(&baud_rate) as u32, parity, stop_bits)
 }

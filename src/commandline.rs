@@ -1,3 +1,4 @@
+use crate::config::DEFAULT_CONFIG_FILE;
 use clap::{Parser, Subcommand, ValueEnum};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 pub use device_daemon_core::service_cli::ServiceAction;
@@ -320,7 +321,7 @@ const fn about_text() -> &'static str {
 #[command(version, about=about_text(), long_about = None)]
 pub struct Args {
     /// Path to the combined YAML configuration file.
-    #[arg(short, long, global = true, default_value = "config.yml")]
+    #[arg(short, long, global = true, default_value = DEFAULT_CONFIG_FILE)]
     pub config: std::path::PathBuf,
 
     #[command(flatten)]

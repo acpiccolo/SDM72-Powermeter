@@ -1,14 +1,9 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use device_daemon_core::minimum_modbus_rtu_delay;
-use device_daemon_core::service::ServiceAction as CoreServiceAction;
+use device_daemon_core::{effective_serial_delay, modbus, SerialFraming};
 use log::*;
 use sdm72_lib::{protocol as proto, tokio_async_safe_client::SafeClient};
 use std::{future::Future, io, pin::Pin, time::Duration};
-use tokio_modbus::{
-    client::{Client, Context as ModbusContext},
-    Slave,
-};
 
 mod commandline;
 mod config;
@@ -16,84 +11,34 @@ mod daemon;
 mod mqtt;
 mod scan;
 
-struct TimeoutModbusClient {
-    inner: ModbusContext,
-    timeout: Duration,
-}
-
-#[async_trait::async_trait]
-impl Client for TimeoutModbusClient {
-    async fn call(
-        &mut self,
-        request: tokio_modbus::Request<'_>,
-    ) -> tokio_modbus::Result<tokio_modbus::Response> {
-        match tokio::time::timeout(self.timeout, self.inner.call(request)).await {
-            Ok(result) => result,
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("Modbus request timed out after {:?}", self.timeout),
-            )
-            .into()),
-        }
-    }
-
-    async fn disconnect(&mut self) -> io::Result<()> {
-        self.inner.disconnect().await
-    }
-}
-
-impl tokio_modbus::prelude::SlaveContext for TimeoutModbusClient {
-    fn set_slave(&mut self, slave: Slave) {
-        self.inner.set_slave(slave);
-    }
-}
-
-fn check_rtu_delay(delay: Duration, baud_rate: &proto::BaudRate) -> Result<Duration> {
-    let min_rtu_delay = minimum_modbus_rtu_delay(u16::from(baud_rate) as u32)?;
-    if delay < min_rtu_delay {
-        warn!(
-            "Your RTU delay of {delay:?} is below the minimum delay of {min_rtu_delay:?}, fallback to minimum"
-        );
-        return Ok(min_rtu_delay);
-    }
-    Ok(delay)
-}
-
-pub(crate) async fn connect_client(
+pub(crate) async fn connect_context(
     connection: &config::ResolvedConnection,
     timeout: Duration,
 ) -> Result<SafeClient> {
-    let ctx: ModbusContext = match connection {
+    let context = match connection {
         config::ResolvedConnection::Tcp { address, slave } => {
             trace!("Open TCP address {address} slave {slave}");
-            tokio_modbus::client::tcp::connect_slave(*address, Slave(**slave))
-                .await
-                .with_context(|| format!("Cannot open {address:?}"))?
+            modbus::connect_tcp(*address, **slave, timeout).await?
         }
         config::ResolvedConnection::Serial {
             device,
             baud_rate,
             address,
-            parity_and_stop_bit,
+            framing,
         } => {
             trace!(
-                "Open serial RTU {device} address {address} baud rate {baud_rate} parity and stop bits {parity_and_stop_bit}"
+                "Open serial RTU {device} address {address} baud rate {baud_rate} parity and stop bits {framing}"
             );
-            let serial =
-                tokio_serial::SerialStream::open(&sdm72_lib::tokio_common::serial_port_builder(
-                    device,
-                    baud_rate,
-                    parity_and_stop_bit,
-                ))
-                .with_context(|| format!("Cannot open device {device} baud rate {baud_rate}"))?;
-            tokio_modbus::client::rtu::attach_slave(serial, Slave(**address))
+            modbus::connect_rtu(
+                device,
+                crate::scan::serial_settings(*baud_rate, *framing),
+                **address,
+                timeout,
+            )
+            .await?
         }
     };
-    let client: Box<dyn Client> = Box::new(TimeoutModbusClient {
-        inner: ctx,
-        timeout,
-    });
-    Ok(SafeClient::new(ModbusContext::from(client)))
+    Ok(SafeClient::new(context))
 }
 
 fn read_authorization_password() -> Result<String> {
@@ -162,16 +107,15 @@ async fn main() -> Result<()> {
         device_daemon_core::logging::init_flexi_logger(args.verbose.log_level_filter())?;
 
     if let Some(commandline::Connection::Service { action }) = args.connection.as_ref() {
-        let (core_action, options) = action.as_core_parts();
-        if matches!(core_action, CoreServiceAction::Install) {
-            config::Config::load(&args.config)?;
-        }
-        return device_daemon_core::service_cli::manage_configured_service(
-            core_action,
+        return device_daemon_core::service_cli::handle_service_command(
+            action,
             "sdm72",
-            options,
             &args.config,
             &[],
+            |path| {
+                config::Config::load(path)?;
+                Ok(())
+            },
         );
     }
 
@@ -183,7 +127,8 @@ async fn main() -> Result<()> {
         anyhow::bail!("Modbus timeout must be greater than zero");
     }
     if let Some(baud_rate) = connection.baud_rate() {
-        delay = check_rtu_delay(delay, &baud_rate)?;
+        delay =
+            effective_serial_delay(delay, u16::from(baud_rate) as u32, SerialFraming::ModbusRtu)?;
     }
 
     let daemon_options = match command {
@@ -198,7 +143,7 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Some(command) => {
-            let mut client = connect_client(&connection, timeout).await?;
+            let mut client = connect_context(&connection, timeout).await?;
             return run_command(command, &mut client, delay, args.no_json).await;
         }
     };
@@ -407,26 +352,4 @@ async fn run_command(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rtu_delay_uses_shared_minimum() {
-        let minimum = Duration::from_micros(2_006);
-        assert_eq!(
-            check_rtu_delay(Duration::ZERO, &proto::BaudRate::B19200).unwrap(),
-            minimum
-        );
-        assert_eq!(
-            check_rtu_delay(minimum, &proto::BaudRate::B19200).unwrap(),
-            minimum
-        );
-        assert_eq!(
-            check_rtu_delay(Duration::from_millis(5), &proto::BaudRate::B19200).unwrap(),
-            Duration::from_millis(5)
-        );
-    }
 }
